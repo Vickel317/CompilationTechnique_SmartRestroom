@@ -10,8 +10,8 @@ from collections import namedtuple
 Token = namedtuple("Token", "kind text line col")
 
 KEYWORDS = {"board", "sensor", "actuator", "config", "rules", "const",
-            "when", "control", "by", "above", "below",
-            "on", "off", "alert", "true", "false"}
+            "if", "toggle", "by", "above", "below",
+            "on", "off", "boost", "for", "alert", "true", "false"}
 BOARDS = {"uno", "esp32"}
 UNITS = {"ppm", "cm", "ms", "s", "min"}          # "%" is handled as a symbol
 PIN_RE = re.compile(r"D[0-9]+|A[0-9]+|GPIO[0-9]+")
@@ -36,7 +36,7 @@ class SyntaxErr(Exception):
 def classify_word(word):
     # A word is matched once, then sorted into a token kind in this order.
     if word in KEYWORDS:
-        return word                 # keywords use their own text as kind: "when"
+        return word                 # keywords use their own text as kind: "if"
     if word in BOARDS:
         return "BOARD_NAME"
     if word in UNITS:
@@ -208,25 +208,25 @@ class Parser:
         # number stays as text; semantic analysis converts it (int, float, hex)
         return {"type": "quantity", "number": number.text, "unit": unit}
 
-    # rules_block = "rules" "{" { rule | control } "}" ;
+    # rules_block = "rules" "{" { rule | toggle } "}" ;
     def parse_rules(self):
         self.expect("rules")
         self.expect("{")
         items = []
         while not self.check("}"):
-            if self.check("when"):
+            if self.check("if"):
                 items.append(self.parse_rule())
-            elif self.check("control"):
-                items.append(self.parse_control())
+            elif self.check("toggle"):
+                items.append(self.parse_toggle())
             else:
-                self.error("expected when, control or }")
+                self.error("expected if, toggle or }")
         self.expect("}")
         return {"type": "rules", "items": items}
 
-    # rule = "when" ID relop threshold "{" action { action } "}" ;
+    # rule = "if" ID relop threshold "{" action { action } "}" ;
     # relop = ">" | "<" | ">=" | "<=" ;
     def parse_rule(self):
-        start = self.expect("when")
+        start = self.expect("if")
         sensor = self.expect("ID")
         op = self.expect(">", "<", ">=", "<=")
         threshold = self.parse_threshold()
@@ -235,16 +235,17 @@ class Parser:
         while self.check("ID", "alert"):        # FIRST(action) = ID, alert
             actions.append(self.parse_action())
         self.expect("}")
-        return {"type": "when", "sensor": sensor.text, "op": op.kind,
+        return {"type": "if", "sensor": sensor.text, "op": op.kind,
                 "threshold": threshold, "actions": actions, "line": start.line}
 
-    # control = "control" ID "by" ID "{"
-    #               "on"  direction threshold ";"
-    #               "off" direction threshold ";"
-    #           "}" ;
+    # toggle = "toggle" ID "by" ID "{"
+    #              "on"  direction threshold ";"
+    #              "off" direction threshold ";"
+    #              [ "boost" [ direction threshold "for" ] quantity ";" ]
+    #          "}" ;
     # direction = "above" | "below" ;
-    def parse_control(self):
-        start = self.expect("control")
+    def parse_toggle(self):
+        start = self.expect("toggle")
         target = self.expect("ID")
         self.expect("by")
         sensor = self.expect("ID")
@@ -260,11 +261,23 @@ class Parser:
         off_value = self.parse_threshold()
         self.expect(";")
 
+        boost = None
+        if self.check("boost"):
+            self.advance()
+            b_dir, b_val = None, None
+            if self.check("above", "below"):
+                b_dir = self.advance().kind
+                b_val = self.parse_threshold()
+                self.expect("for")
+            duration = self.parse_quantity()
+            self.expect(";")
+            boost = {"dir": b_dir, "value": b_val, "duration": duration}
+
         self.expect("}")
-        return {"type": "control", "target": target.text, "sensor": sensor.text,
+        return {"type": "toggle", "target": target.text, "sensor": sensor.text,
                 "on": {"dir": on_dir.kind, "value": on_value},
                 "off": {"dir": off_dir.kind, "value": off_value},
-                "line": start.line}
+                "boost": boost, "line": start.line}
 
     # threshold = quantity | ID ;
     def parse_threshold(self):
@@ -274,13 +287,17 @@ class Parser:
             return {"type": "const_ref", "name": self.advance().text}
         self.error("expected a number or a constant name")
 
-    # action = ID ( "on" | "off" ) ";" | "alert" STRING ";" ;
+    # action = ID ( "on" [ "for" quantity ] | "off" ) ";" | "alert" STRING ";" ;
     def parse_action(self):
         if self.check("ID"):
             target = self.advance()
             state = self.expect("on", "off")
+            duration = None
+            if state.kind == "on" and self.check("for"):
+                self.advance()
+                duration = self.parse_quantity()
             self.expect(";")
-            return {"type": "switch", "target": target.text, "state": state.kind}
+            return {"type": "switch", "target": target.text, "state": state.kind, "duration": duration}
         if self.check("alert"):
             self.advance()
             message = self.expect("STRING")
@@ -296,22 +313,30 @@ class Parser:
 EXAMPLE = """
 board uno;
 
-config { sensor_period = 500 ms; ir_pin = D3; }
+config {
+    sensor_period = 500 ms;
+    ir_pin = D3;
+    ir_next = 0x15;
+    ir_prev = 0x07;
+    clean_btn = D4;
+}
 
-const ODOR_LIMIT = 400 ppm;
+const ODOR_LIMIT = 700 ppm;
 
-sensor gas      { pin = A0; range = 0 .. 1000 ppm; warmup = 30 s; }
-sensor soap     { trig = D5; echo = D6; full = 3 cm; empty = 20 cm; }
+sensor gas      { pin = A0; warmup = 5 s; clean_air = 420 ppm; }
+sensor soap     { trig = D9; echo = D10; full = 2 cm; empty = 20 cm; }
 sensor visitors { pin = D2; per_visitor = 2; }
 
-actuator fan { pin = D7; active_low = true; }
-actuator lcd { address = 0x27; }
+actuator fan       { pin = D7; active_low = true; led = D8; }
+actuator buzzer    { pin = D6; }
+actuator alert_led { pin = D13; }
+actuator lcd       { address = 0x27; }
 
 rules {
-    control fan by gas { on above ODOR_LIMIT; off below 350 ppm; }
-    when gas > ODOR_LIMIT { alert "HIGH ODOR"; }
-    when soap < 10 %      { alert "LOW SOAP"; }
-    when visitors > 50    { alert "CLEANING DUE"; }
+    toggle fan by gas { on above ODOR_LIMIT; off below 600 ppm; boost 30 s; }
+    if gas > ODOR_LIMIT { alert "HIGH ODOR"; }
+    if soap < 10 %      { alert "LOW SOAP"; }
+    if visitors > 50    { alert "CLEANING DUE"; }
 }
 """
 
