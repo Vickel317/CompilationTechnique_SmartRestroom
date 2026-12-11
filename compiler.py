@@ -230,7 +230,11 @@ def _read_source(path: str | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    source = _read_source(args.input)
+    try:
+        source = _read_source(args.input)
+    except OSError as e:
+        print(f"Error: cannot read input file {args.input!r}: {e.strerror}", file=sys.stderr)
+        return 1
     try:
         tokens, ast, analyzed, ino_code = compile_source(source)
     except SyntaxErr as e:

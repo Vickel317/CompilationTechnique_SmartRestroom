@@ -3,9 +3,11 @@ Automated test suite for the Smart Restroom DSL compiler
 (Lexer -> Parser -> Semantic Analyzer -> Tinkercad/Arduino Code Generator).
 """
 
+import contextlib
+import io
 import unittest
 
-from compiler import compile_source, format_ast_tree, format_symbol_table, format_tokens
+from compiler import compile_source, format_ast_tree, format_symbol_table, format_tokens, main
 from parser import EXAMPLE, Parser, tokenize
 from semantic import SemanticError, analyze
 
@@ -59,6 +61,22 @@ SEMANTIC_ERROR_CASES = [
                                 "must be less than 'empty'"),
     ("hex_with_unit",           "board uno; const BAD = 0x27 ppm;",
                                 "hex literal 0x27 cannot have unit"),
+    ("second_ultrasonic_in_rule", "board uno; sensor soap { trig = D9; echo = D10; } sensor soap2 { trig = D11; echo = D12; } rules { if soap2 < 5 cm { alert \"S2\"; } }",
+                                "sensor 'soap2' cannot be used in rules"),
+    ("digital_pin_sensor_in_rule", "board uno; sensor door { pin = D5; } rules { if door > 0 { alert \"D\"; } }",
+                                "sensor 'door' cannot be used in rules"),
+    ("timed_switch_on_non_fan", "board uno; sensor gas { pin = A0; range = 0 .. 100 ppm; } actuator fan { pin = D7; } actuator lamp { pin = D8; } rules { if gas > 5 ppm { lamp on for 5 s; } }",
+                                "'lamp on for' is not supported"),
+    ("boost_on_non_fan_toggle", "board uno; sensor gas { pin = A0; range = 0 .. 1000 ppm; } actuator fan { pin = D7; } actuator lamp { pin = D8; } rules { toggle fan by gas { on above 700 ppm; off below 600 ppm; } toggle lamp by gas { on above 800 ppm; off below 100 ppm; boost 10 s; } }",
+                                "'boost' on the toggle rule for 'lamp' is not supported"),
+    ("samples_overflow",        "board uno; sensor gas { pin = A0; clean_air = 400 ppm; samples = 300; }",
+                                "'samples' must be an integer between 1 and 255"),
+    ("ir_code_overflow",        "board uno; config { ir_pin = D3; ir_next = 0x1FF; }",
+                                "'ir_next' must be an integer between 0 and 255"),
+    ("leading_zero_pin_conflict", "board uno; actuator fan { pin = D7; } actuator lamp { pin = D07; }",
+                                "pin conflict: D7"),
+    ("const_error_has_line",    "board uno;\nconst BAD = 0x27 ppm;",
+                                "line 2: hex literal"),
 ]
 
 
@@ -170,6 +188,41 @@ class TestValidCompilation(unittest.TestCase):
         self.assertIn('{ S_AMMONIA, OP_GT, 150.0f, ACT_FAN_BOOST, "", -1, false, 20000UL }', ino)
         for expected in ("UART Serial pin", "outside declared range", "exceeds LCD width"):
             self.assertIn(expected, warnings)
+
+
+class TestBugFixes(unittest.TestCase):
+    def test_time_threshold_is_converted_to_sensor_unit(self):
+        src = 'board uno; sensor t { pin = A1; range = 0 .. 10 s; } rules { if t > 500 ms { alert "T"; } }'
+        _, _, analyzed, ino = compile_source(src)
+        self.assertEqual((analyzed.rules[0].threshold.value, analyzed.rules[0].threshold.unit), (0.5, "s"))
+        self.assertIn('{ S_AMMONIA, OP_GT, 0.5f, ACT_ALERT, "T", -1, false, 0UL }', ino)
+
+    def test_digital_pin_sensor_does_not_become_gas_sensor(self):
+        _, _, _, ino = compile_source("board uno; sensor door { pin = D5; }")
+        self.assertIn("#define HAS_GAS 0", ino)
+        self.assertNotIn("PIN_GAS", ino.split("// --- Compiled Settings ---")[0])
+
+    def test_esp32_adc_pin_sensor_still_fills_gas_slot(self):
+        _, _, _, ino = compile_source('board esp32; sensor knob { pin = GPIO32; } rules { if knob > 100 { alert "K"; } }')
+        self.assertIn("#define HAS_GAS 1", ino)
+        self.assertIn('{ S_AMMONIA, OP_GT, 100.0f, ACT_ALERT, "K", -1, false, 0UL }', ino)
+
+    def test_timed_switch_on_fan_is_still_a_boost(self):
+        src = "board uno; sensor gas { pin = A0; range = 0 .. 100 ppm; } actuator fan { pin = D7; } rules { if gas > 5 ppm { fan on for 5 s; } }"
+        _, _, _, ino = compile_source(src)
+        self.assertIn('{ S_AMMONIA, OP_GT, 5.0f, ACT_FAN_BOOST, "", -1, false, 5000UL }', ino)
+
+    def test_leading_zero_pin_is_normalized(self):
+        _, _, analyzed, ino = compile_source("board uno; sensor gas { pin = A05; range = 0 .. 9; }")
+        self.assertIn("const uint8_t PIN_GAS = A5; // A5", ino)
+        self.assertIn("A5", analyzed.symbols.pins)
+
+    def test_cli_reports_missing_input_file(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = main(["/nonexistent/restroom.dsl"])
+        self.assertEqual(code, 1)
+        self.assertIn("cannot read input file '/nonexistent/restroom.dsl'", stderr.getvalue())
 
 
 class TestSemanticErrors(unittest.TestCase):

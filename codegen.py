@@ -20,6 +20,8 @@ from semantic import (
     SensorSymbol,
     SwitchAction,
     ToggleRule,
+    bind_sensor_slots,
+    select_fan,
 )
 
 RUNTIME_PATH = Path(__file__).with_name("runtime_engine.ino")
@@ -87,10 +89,6 @@ def _switch_action_enum(is_fan: bool, state: str) -> str:
 # DEVICE SELECTION HELPERS
 # ------------------------------------------------------------
 
-def _first_sensor_of_kind(sensors: list[SensorSymbol], kinds: tuple[str, ...]) -> SensorSymbol | None:
-    return next((s for s in sensors if s.sensor_kind in kinds), None)
-
-
 def _first_named(
     actuators: list[ActuatorSymbol], name: str, excluding: ActuatorSymbol | None,
 ) -> ActuatorSymbol | None:
@@ -121,11 +119,10 @@ class ArduinoCodeGenerator:
 
     def _bind_sensors(self) -> None:
         sensors = list(self.program.symbols.sensors.values())
-        self.gas_sensor = _first_sensor_of_kind(sensors, ("gas_mq135", "analog_mapped"))
-        if self.gas_sensor is None:
-            self.gas_sensor = _first_sensor_of_kind(sensors, ("generic_pin",))
-        self.soap_sensor = _first_sensor_of_kind(sensors, ("ultrasonic",))
-        self.visitor_sensor = _first_sensor_of_kind(sensors, ("counter",))
+        slots = bind_sensor_slots(self.program.board, sensors)
+        self.gas_sensor = slots.gas
+        self.soap_sensor = slots.soap
+        self.visitor_sensor = slots.visitors
 
         self.sensor_enum: dict[str, str] = {}
         slots = ((self.gas_sensor, "S_AMMONIA"), (self.soap_sensor, "S_SOAP"), (self.visitor_sensor, "S_VISITORS"))
@@ -136,7 +133,7 @@ class ArduinoCodeGenerator:
     def _bind_actuators(self) -> None:
         actuators = list(self.program.symbols.actuators.values())
         digital = [a for a in actuators if a.actuator_kind == "digital"]
-        self.fan_act = self._select_fan(digital)
+        self.fan_act = select_fan(self.program.rules, self.program.symbols.actuators)
         self.buzzer_act = _first_named(digital, "buzzer", excluding=self.fan_act)
         self.alert_led_act = _first_named(digital, "alert_led", excluding=self.fan_act)
         self.lcd_act = next((a for a in actuators if a.actuator_kind == "lcd"), None)
@@ -144,13 +141,6 @@ class ArduinoCodeGenerator:
         slotted = (self.fan_act, self.buzzer_act, self.alert_led_act)
         slotted_names = {a.name for a in slotted if a is not None}
         self.extra_actuators = [a for a in digital if a.name not in slotted_names]
-
-    def _select_fan(self, digital: list[ActuatorSymbol]) -> ActuatorSymbol | None:
-        """The fan is the target of the first toggle rule, else the digital actuator named "fan"."""
-        toggle_targets = [r.target for r in self.program.rules if isinstance(r, ToggleRule)]
-        if toggle_targets:
-            return self.program.symbols.actuators[toggle_targets[0]]
-        return next((a for a in digital if a.name == "fan"), None)
 
     def _is_fan(self, actuator_name: str) -> bool:
         return self.fan_act is not None and actuator_name == self.fan_act.name
@@ -161,8 +151,8 @@ class ArduinoCodeGenerator:
     # ---------- Expression lookups ----------
 
     def _sensor_id(self, sensor_name: str) -> str:
-        # A sensor that fills no runtime slot is read through the gas slot.
-        return self.sensor_enum.get(sensor_name, "S_AMMONIA")
+        # Semantic analysis only lets rules use slotted sensors, so the lookup always succeeds.
+        return self.sensor_enum[sensor_name]
 
     def _switch_target_macros(self, actuator_name: str) -> tuple[str, str]:
         """Return the (pin, active-low) C++ expressions a rule row uses to drive `actuator_name`."""

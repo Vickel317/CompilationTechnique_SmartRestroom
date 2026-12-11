@@ -9,6 +9,7 @@ Checks meaning and hardware rules the grammar alone cannot catch:
   5. Rule checks: references, unit matching, and hysteresis deadbands (toggle)
 """
 
+import re
 from collections import namedtuple
 from dataclasses import dataclass, field
 
@@ -38,6 +39,8 @@ LCD_PROPS = {"address", "cols", "rows"}
 DIGITAL_ACTUATOR_PROPS = {"pin", "active_low", "led"}
 
 DEFAULT_LCD_ADDRESS = 0x27
+UINT8_MAX = 255
+PIN_NAME_RE = re.compile(r"(D|A|GPIO)([0-9]+)")
 
 QuantityValue     = namedtuple("QuantityValue", "value unit")
 RangeValue        = namedtuple("RangeValue", "low high unit")
@@ -52,6 +55,7 @@ AlertAction       = namedtuple("AlertAction", "message")
 IfRule            = namedtuple("IfRule", "sensor op threshold actions")
 ToggleRule        = namedtuple("ToggleRule", "target sensor on_dir on_threshold off_dir off_threshold boost", defaults=(None,))
 AnalyzedProgram   = namedtuple("AnalyzedProgram", "board config symbols rules warnings")
+SensorSlots       = namedtuple("SensorSlots", "gas soap visitors")
 
 
 @dataclass
@@ -120,10 +124,23 @@ def parse_number_text(text: str) -> int | float:
     return int(text)
 
 
+def convert_time(quantity: QuantityValue, unit: str) -> QuantityValue:
+    value = quantity.value * TIME_TO_MS[quantity.unit] / TIME_TO_MS[unit]
+    if float(value).is_integer():
+        value = int(value)
+    return QuantityValue(value, unit)
+
+
 def first_prop_line(decl: dict) -> int | None:
     if not decl["props"]:
         return None
     return decl["props"][0].get("line")
+
+
+def canonical_pin_name(pin: str) -> str:
+    # "A05" and "A5" are the same pin; one spelling keeps conflict checks and generated C++ correct.
+    prefix, number = PIN_NAME_RE.fullmatch(pin).groups()
+    return f"{prefix}{int(number)}"
 
 
 def uno_pin_problem(pin: str, role: str) -> str | None:
@@ -164,6 +181,45 @@ def arduino_pin_expr(pin: str) -> str:
 
 
 # ------------------------------------------------------------
+# RUNTIME DEVICE SLOTS
+# The generated runtime has fixed slots: one gas, one soap and one visitor sensor, and one fan.
+# These functions pick which declared device fills each slot; the analyzer and codegen share them.
+# ------------------------------------------------------------
+
+def pin_supports_adc(board: str, pin: PinRef | None) -> bool:
+    if pin is None:
+        return False
+    if board == "uno":
+        return pin.name.startswith("A")
+    return int(pin.name[4:]) in ESP32_ADC
+
+
+def first_sensor_of_kind(sensors: list[SensorSymbol], kinds: tuple[str, ...]) -> SensorSymbol | None:
+    return next((s for s in sensors if s.sensor_kind in kinds), None)
+
+
+def bind_sensor_slots(board: str, sensors: list[SensorSymbol]) -> SensorSlots:
+    gas = first_sensor_of_kind(sensors, ("gas_mq135", "analog_mapped"))
+    if gas is None:
+        # A plain pin sensor fills the gas slot only if the runtime can analogRead its pin.
+        gas = next(
+            (s for s in sensors if s.sensor_kind == "generic_pin" and pin_supports_adc(board, s.props["pin"])),
+            None,
+        )
+    soap = first_sensor_of_kind(sensors, ("ultrasonic",))
+    visitors = first_sensor_of_kind(sensors, ("counter",))
+    return SensorSlots(gas, soap, visitors)
+
+
+def select_fan(rules: list, actuators: dict[str, ActuatorSymbol]) -> ActuatorSymbol | None:
+    """The fan is the target of the first toggle rule, else the digital actuator named "fan"."""
+    for rule in rules:
+        if isinstance(rule, ToggleRule):
+            return actuators[rule.target]
+    return next((a for a in actuators.values() if a.actuator_kind == "digital" and a.name == "fan"), None)
+
+
+# ------------------------------------------------------------
 # SEMANTIC ANALYZER
 # ------------------------------------------------------------
 
@@ -180,6 +236,10 @@ class SemanticAnalyzer:
         self.symbols = SymbolTable()
         self.config = ConfigInfo()
         self.rules: list[IfRule | ToggleRule] = []
+        self.sensor_slots = SensorSlots(None, None, None)
+        # Fan-only features, checked once all rules are known: (actuator name, line).
+        self.timed_switches: list[tuple[str, int | None]] = []
+        self.boosted_toggles: list[tuple[str, int | None]] = []
         self.errors: list[str] = []
         self.warnings: list[str] = []
 
@@ -196,7 +256,9 @@ class SemanticAnalyzer:
 
         self.config.baud_rate = BOARD_SPECS[self.board]["default_baud"]
         rule_blocks = self._analyze_declarations()
+        self.sensor_slots = bind_sensor_slots(self.board, list(self.symbols.sensors.values()))
         self._analyze_rule_blocks(rule_blocks)
+        self._check_fan_only_features()
 
         if self.errors:
             raise SemanticError(self.errors, self.warnings)
@@ -238,6 +300,18 @@ class SemanticAnalyzer:
         if item["type"] == "if":
             return self._analyze_if(item)
         return self._analyze_toggle(item, toggle_lines)
+
+    def _check_fan_only_features(self) -> None:
+        fan = select_fan(self.rules, self.symbols.actuators)
+        fan_name = fan.name if fan is not None else None
+        fan_label = repr(fan_name) if fan_name is not None else "none"
+        fan_note = f"the fan is the first toggle rule's target, else the actuator named 'fan'; here: {fan_label}"
+        for name, line in self.timed_switches:
+            if name != fan_name:
+                self.error(f"'{name} on for' is not supported: only the fan can be switched on for a duration ({fan_note})", line)
+        for name, line in self.boosted_toggles:
+            if name != fan_name:
+                self.error(f"'boost' on the toggle rule for {name!r} is not supported: boost only drives the fan ({fan_note})", line)
 
     # ---------- Values ----------
 
@@ -317,6 +391,7 @@ class SemanticAnalyzer:
 
     def _claim_pin(self, pin: str, role: str, owner: str, line: int | None) -> PinRef | None:
         """Validate `pin` for the board and record `owner` as its only user in the pin map."""
+        pin = canonical_pin_name(pin)
         expr = self._board_pin_expr(pin, role, line)
         if expr is None:
             return None
@@ -358,14 +433,24 @@ class SemanticAnalyzer:
             return None
         return self._claim_pin(prop["value"]["pin"], role, f"{owner} ({key})", prop.get("line"))
 
-    def _prop_int(self, props: dict[str, dict], key: str, owner: str, default: int | None = 1, min_val: int = 1) -> int | None:
+    def _prop_int(
+        self, props: dict[str, dict], key: str, owner: str,
+        default: int | None = 1, min_val: int = 1, max_val: int | None = None,
+    ) -> int | None:
         if key not in props:
             return default
         prop = props[key]
         q = self._parse_quantity(prop["value"], prop.get("line"))
-        is_valid = q is not None and q.unit is None and isinstance(q.value, int) and q.value >= min_val
+        is_valid = (
+            q is not None and q.unit is None and isinstance(q.value, int)
+            and q.value >= min_val and (max_val is None or q.value <= max_val)
+        )
         if not is_valid:
-            self.error(f"{owner} {key!r} must be an integer >= {min_val} without units", prop.get("line"))
+            if max_val is None:
+                requirement = f"an integer >= {min_val}"
+            else:
+                requirement = f"an integer between {min_val} and {max_val}"
+            self.error(f"{owner} {key!r} must be {requirement} without units", prop.get("line"))
             return default
         return q.value
 
@@ -421,8 +506,8 @@ class SemanticAnalyzer:
             cfg.ir_pin = self._prop_pin(props, "ir_pin", "input", "config")
         if "clean_btn" in props:
             cfg.clean_btn = self._prop_pin(props, "clean_btn", "input", "config")
-        cfg.ir_next = self._prop_int(props, "ir_next", "config", default=cfg.ir_next, min_val=0)
-        cfg.ir_prev = self._prop_int(props, "ir_prev", "config", default=cfg.ir_prev, min_val=0)
+        cfg.ir_next = self._prop_int(props, "ir_next", "config", default=cfg.ir_next, min_val=0, max_val=UINT8_MAX)
+        cfg.ir_prev = self._prop_int(props, "ir_prev", "config", default=cfg.ir_prev, min_val=0, max_val=UINT8_MAX)
         self._check_ir_codes_differ(props)
 
     def _check_ir_codes_differ(self, props: dict[str, dict]) -> None:
@@ -527,7 +612,7 @@ class SemanticAnalyzer:
         clean_air_ppm = self._gas_clean_air_ppm(owner, props["clean_air"])
         smoothing = self._gas_smoothing(owner, props)
         max_ppm = self._gas_max_ppm(owner, props)
-        samples = self._prop_int(props, "samples", owner, default=16)
+        samples = self._prop_int(props, "samples", owner, default=16, max_val=UINT8_MAX)
         warmup_ms = self._prop_time_ms(props, "warmup", owner)
         return SensorSymbol(
             name, "gas_mq135", "ppm",
@@ -595,7 +680,7 @@ class SemanticAnalyzer:
             name, "counter", None,
             {
                 "pin": self._prop_pin(props, "pin", "input", owner),
-                "per_visitor": self._prop_int(props, "per_visitor", owner),
+                "per_visitor": self._prop_int(props, "per_visitor", owner, max_val=UINT8_MAX),
                 "active_low": self._prop_bool(props, "active_low", owner, default=False),
                 "cooldown_ms": self._prop_time_ms(props, "cooldown", owner, default=100),
                 "debounce_ms": self._prop_time_ms(props, "debounce", owner, default=50),
@@ -645,8 +730,8 @@ class SemanticAnalyzer:
         if address is not None:
             self._check_lcd_address(address, owner, props["address"].get("line"))
         self._claim_i2c_pins(owner, line)
-        cols = self._prop_int(props, "cols", owner, 16)
-        rows = self._prop_int(props, "rows", owner, 2)
+        cols = self._prop_int(props, "cols", owner, 16, max_val=UINT8_MAX)
+        rows = self._prop_int(props, "rows", owner, 2, max_val=UINT8_MAX)
         return ActuatorSymbol(name, "lcd", {"address": address or DEFAULT_LCD_ADDRESS, "cols": cols, "rows": rows})
 
     def _check_lcd_address(self, address: int, owner: str, line: int | None) -> None:
@@ -681,6 +766,18 @@ class SemanticAnalyzer:
 
     # ---------- Pass 2: thresholds ----------
 
+    def _lookup_rule_sensor(self, name: str, line: int | None) -> SensorSymbol | None:
+        """Look up a sensor used in a rule; it must be one the runtime actually reads."""
+        sensor = self._lookup(name, "sensor", line)
+        if sensor is not None and sensor not in self.sensor_slots:
+            in_use = ", ".join(repr(s.name) for s in self.sensor_slots if s is not None) or "none"
+            self.error(
+                f"sensor {name!r} cannot be used in rules: the runtime only reads one gas/analog-pin sensor, "
+                f"one ultrasonic sensor and one counter sensor (in use: {in_use})",
+                line,
+            )
+        return sensor
+
     def _lookup_switchable_actuator(self, name: str, line: int | None) -> ActuatorSymbol | None:
         actuator = self._lookup(name, "actuator", line)
         if actuator is None:
@@ -714,13 +811,10 @@ class SemanticAnalyzer:
         return quantity, None
 
     def _align_threshold_unit(self, quantity: QuantityValue, sensor: SensorSymbol, line: int | None) -> QuantityValue | None:
-        # A time threshold whose unit differs from the sensor's is converted to ms,
-        # whatever time unit the sensor itself uses.
         if quantity.unit == sensor.unit:
             return quantity
         if sensor.unit in TIME_TO_MS and quantity.unit in TIME_TO_MS:
-            value_ms = int(round(quantity.value * TIME_TO_MS[quantity.unit]))
-            return QuantityValue(value_ms, "ms")
+            return convert_time(quantity, sensor.unit)
         self.error(f"unit mismatch for sensor {sensor.name!r}: expected {sensor.unit!r}, got {quantity.unit!r}", line)
         return None
 
@@ -741,7 +835,7 @@ class SemanticAnalyzer:
 
     def _analyze_if(self, item: dict) -> IfRule | None:
         line = item.get("line")
-        sensor = self._lookup(item["sensor"], "sensor", line)
+        sensor = self._lookup_rule_sensor(item["sensor"], line)
         threshold = None
         if sensor is not None:
             threshold = self._resolve_threshold(item["threshold"], sensor, line)
@@ -769,6 +863,7 @@ class SemanticAnalyzer:
             return None
         duration_ms = None
         if node.get("duration") is not None:
+            self.timed_switches.append((actuator.name, line))
             label = f"switch duration on {actuator.name!r}"
             duration_ms = self._parse_duration_ms(node["duration"], label, line, positive=True)
         return SwitchAction(actuator.name, node["state"], duration_ms)
@@ -790,9 +885,11 @@ class SemanticAnalyzer:
     def _analyze_toggle(self, item: dict, toggle_lines: dict[str, int | None]) -> ToggleRule | None:
         line = item.get("line")
         target = self._lookup_switchable_actuator(item["target"], line)
-        sensor = self._lookup(item["sensor"], "sensor", line)
+        sensor = self._lookup_rule_sensor(item["sensor"], line)
         if target is not None:
             self._register_toggle_target(target.name, toggle_lines, line)
+        if target is not None and item.get("boost") is not None:
+            self.boosted_toggles.append((target.name, line))
 
         on_dir = item["on"]["dir"]
         off_dir = item["off"]["dir"]

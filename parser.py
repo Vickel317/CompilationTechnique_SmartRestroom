@@ -176,12 +176,12 @@ class Parser:
 
     # const_decl = "const" ID "=" quantity ";" ;
     def parse_const(self):
-        self.expect("const")
+        keyword = self.expect("const")
         name = self.expect("ID")
         self.expect("=")
         value = self.parse_quantity()
         self.expect(";")
-        return {"type": "const", "name": name.text, "value": value}
+        return {"type": "const", "name": name.text, "value": value, "line": keyword.line}
 
     # property = ID "=" value ";" ;
     def parse_property(self):
