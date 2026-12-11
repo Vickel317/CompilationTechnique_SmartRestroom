@@ -27,6 +27,18 @@ ESP32_INVALID    = {20, 24, 28, 29, 30, 31}
 ESP32_INPUT_ONLY = {34, 35, 36, 39}
 ESP32_ADC        = {0, 2, 4, 12, 13, 14, 15, 25, 26, 27, 32, 33, 34, 35, 36, 39}
 
+# Properties each declaration kind accepts.
+CONFIG_PROPS = {"sensor_period", "lcd_period", "status_period", "ir_pin", "ir_next", "ir_prev", "clean_btn", "baud_rate"}
+ULTRASONIC_PROPS = {"trig", "echo", "full", "empty", "warmup"}
+GAS_PROPS = {"pin", "clean_air", "warmup", "smoothing", "samples", "max"}
+ANALOG_PROPS = {"pin", "range", "warmup"}
+COUNTER_PROPS = {"pin", "per_visitor", "active_low", "cooldown", "debounce"}
+GENERIC_PIN_PROPS = {"pin", "warmup"}
+LCD_PROPS = {"address", "cols", "rows"}
+DIGITAL_ACTUATOR_PROPS = {"pin", "active_low", "led"}
+
+DEFAULT_LCD_ADDRESS = 0x27
+
 QuantityValue     = namedtuple("QuantityValue", "value unit")
 RangeValue        = namedtuple("RangeValue", "low high unit")
 PinRef            = namedtuple("PinRef", "name arduino_expr role owner line", defaults=(None,))
@@ -61,17 +73,94 @@ class SymbolTable:
     actuators: dict[str, ActuatorSymbol] = field(default_factory=dict)
     pins: dict[str, PinRef] = field(default_factory=dict)
 
+    def table_for(self, kind: str) -> dict:
+        tables = {"const": self.consts, "sensor": self.sensors, "actuator": self.actuators}
+        return tables[kind]
+
     def lookup_kind(self, name: str) -> str | None:
-        for kind, tbl in (("const", self.consts), ("sensor", self.sensors), ("actuator", self.actuators)):
-            if name in tbl:
+        for kind in ("const", "sensor", "actuator"):
+            if name in self.table_for(kind):
                 return kind
         return None
 
 
 class SemanticError(Exception):
     def __init__(self, errors: list[str], warnings: list[str] | None = None):
-        self.errors, self.warnings = errors, warnings or []
-        super().__init__(f"Semantic analysis failed with {len(errors)} error(s):\n" + "\n".join(f"  - {e}" for e in errors))
+        self.errors = errors
+        self.warnings = warnings or []
+        error_list = "\n".join(f"  - {e}" for e in errors)
+        super().__init__(f"Semantic analysis failed with {len(errors)} error(s):\n" + error_list)
+
+
+# ------------------------------------------------------------
+# PURE HELPERS
+# ------------------------------------------------------------
+
+def with_line_prefix(msg: str, line: int | None) -> str:
+    if line is None:
+        return msg
+    return f"line {line}: {msg}"
+
+
+def line_suffix(line: int | None) -> str:
+    if line is None:
+        return ""
+    return f" (line {line})"
+
+
+def is_hex_literal(text: str) -> bool:
+    return text.startswith(("0x", "0X"))
+
+
+def parse_number_text(text: str) -> int | float:
+    if is_hex_literal(text):
+        return int(text, 16)
+    if "." in text:
+        return float(text)
+    return int(text)
+
+
+def first_prop_line(decl: dict) -> int | None:
+    if not decl["props"]:
+        return None
+    return decl["props"][0].get("line")
+
+
+def uno_pin_problem(pin: str, role: str) -> str | None:
+    if pin.startswith("D"):
+        number = int(pin[1:])
+        if not (0 <= number <= 13):
+            return f"invalid Arduino Uno digital pin {pin!r} (valid: D0..D13)"
+        if role == "analog":
+            return f"pin {pin!r} is digital-only on uno; analog sensor requires A0..A5"
+        return None
+    if pin.startswith("A") and 0 <= int(pin[1:]) <= 5:
+        return None
+    return f"pin {pin!r} is not valid for board 'uno' (use D0..D13 or A0..A5)"
+
+
+def esp32_pin_problem(pin: str, role: str) -> str | None:
+    if not pin.startswith("GPIO"):
+        return f"pin {pin!r} is not valid for board 'esp32' (use GPIO<n>)"
+    number = int(pin[4:])
+    if not (0 <= number <= 39) or number in ESP32_INVALID:
+        return f"invalid ESP32 pin {pin!r}"
+    if number in ESP32_FLASH:
+        return f"pin {pin!r} is reserved for SPI flash on esp32"
+    if role == "output" and number in ESP32_INPUT_ONLY:
+        return f"pin {pin!r} is input-only on esp32 and cannot be used for output"
+    if role == "analog" and number not in ESP32_ADC:
+        return f"pin {pin!r} does not support ADC analog input on esp32"
+    return None
+
+
+def arduino_pin_expr(pin: str) -> str:
+    # Digital pins become bare numbers ("D7" -> "7", "GPIO25" -> "25"); analog pins keep their name ("A0").
+    if pin.startswith("D"):
+        return str(int(pin[1:]))
+    if pin.startswith("GPIO"):
+        return str(int(pin[4:]))
+    return pin
 
 
 # ------------------------------------------------------------
@@ -79,6 +168,12 @@ class SemanticError(Exception):
 # ------------------------------------------------------------
 
 class SemanticAnalyzer:
+    """Collects every error and warning in one run instead of stopping at the first one.
+
+    Methods that find a problem record it with error()/warn() and return None (or a default),
+    so the caller can keep going.
+    """
+
     def __init__(self, ast: dict):
         self.ast = ast
         self.board = ast.get("board", "")
@@ -89,10 +184,10 @@ class SemanticAnalyzer:
         self.warnings: list[str] = []
 
     def error(self, msg: str, line: int | None = None) -> None:
-        self.errors.append(f"line {line}: {msg}" if line is not None else msg)
+        self.errors.append(with_line_prefix(msg, line))
 
     def warn(self, msg: str, line: int | None = None) -> None:
-        self.warnings.append(f"line {line}: {msg}" if line is not None else msg)
+        self.warnings.append(with_line_prefix(msg, line))
 
     def analyze(self) -> AnalyzedProgram:
         if self.board not in BOARD_SPECS:
@@ -100,162 +195,199 @@ class SemanticAnalyzer:
             raise SemanticError(self.errors, self.warnings)
 
         self.config.baud_rate = BOARD_SPECS[self.board]["default_baud"]
-        config_seen, rule_blocks = False, []
-        handlers = {"const": self._analyze_const, "sensor": self._analyze_sensor, "actuator": self._analyze_actuator}
-
-        # Pass 1: declarations (populate symbol table & pin map)
-        for decl in self.ast.get("decls", []):
-            kind = decl["type"]
-            if kind == "config":
-                if config_seen:
-                    self.error("duplicate 'config' block", decl["props"][0].get("line") if decl["props"] else None)
-                else:
-                    config_seen = True
-                    self._analyze_config(decl)
-            elif kind == "rules":
-                rule_blocks.append(decl)
-            elif kind in handlers:
-                handlers[kind](decl)
-
-        # Pass 2: rules (validate against completed symbol table)
-        toggled: dict[str, int | None] = {}
-        for block in rule_blocks:
-            for item in block["items"]:
-                rule = self._analyze_if(item) if item["type"] == "if" else self._analyze_toggle(item, toggled)
-                if rule:
-                    self.rules.append(rule)
+        rule_blocks = self._analyze_declarations()
+        self._analyze_rule_blocks(rule_blocks)
 
         if self.errors:
             raise SemanticError(self.errors, self.warnings)
         return AnalyzedProgram(self.board, self.config, self.symbols, self.rules, self.warnings)
 
-    # ---------- Value, pin & property helpers ----------
+    # ---------- The two passes ----------
+
+    def _analyze_declarations(self) -> list[dict]:
+        """Pass 1: fill the symbol table and pin map. Returns the rules blocks, kept for pass 2."""
+        config_seen = False
+        rule_blocks = []
+        for decl in self.ast.get("decls", []):
+            kind = decl["type"]
+            if kind == "config" and config_seen:
+                self.error("duplicate 'config' block", first_prop_line(decl))
+            elif kind == "config":
+                config_seen = True
+                self._analyze_config(decl)
+            elif kind == "rules":
+                rule_blocks.append(decl)
+            elif kind == "const":
+                self._analyze_const(decl)
+            elif kind == "sensor":
+                self._analyze_sensor(decl)
+            elif kind == "actuator":
+                self._analyze_actuator(decl)
+        return rule_blocks
+
+    def _analyze_rule_blocks(self, rule_blocks: list[dict]) -> None:
+        """Pass 2: check rules against the completed symbol table and keep the valid ones."""
+        toggle_lines: dict[str, int | None] = {}
+        for block in rule_blocks:
+            for item in block["items"]:
+                rule = self._analyze_rule_item(item, toggle_lines)
+                if rule is not None:
+                    self.rules.append(rule)
+
+    def _analyze_rule_item(self, item: dict, toggle_lines: dict[str, int | None]) -> IfRule | ToggleRule | None:
+        if item["type"] == "if":
+            return self._analyze_if(item)
+        return self._analyze_toggle(item, toggle_lines)
+
+    # ---------- Values ----------
 
     def _parse_quantity(self, node: dict, line: int | None) -> QuantityValue | None:
         if node.get("type") != "quantity":
-            return self.error(f"expected numeric quantity, got {node.get('type')!r}", line)
-        text, unit = node["number"], node["unit"]
-        is_hex = text.startswith(("0x", "0X"))
-        value = int(text, 16) if is_hex else (float(text) if "." in text else int(text))
-        if is_hex and unit is not None:
-            return self.error(f"hex literal {text} cannot have unit {unit!r}", line)
-        return QuantityValue(value, unit)
+            self.error(f"expected numeric quantity, got {node.get('type')!r}", line)
+            return None
+        text = node["number"]
+        unit = node["unit"]
+        if is_hex_literal(text) and unit is not None:
+            self.error(f"hex literal {text} cannot have unit {unit!r}", line)
+            return None
+        return QuantityValue(parse_number_text(text), unit)
 
     def _parse_range(self, node: dict, line: int | None) -> RangeValue | None:
         if node.get("type") != "range":
-            return self.error(f"expected range (e.g. 0 .. 1000 ppm), got {node.get('type')!r}", line)
-        low_q, high_q = self._parse_quantity(node["low"], line), self._parse_quantity(node["high"], line)
-        if not low_q or not high_q:
+            self.error(f"expected range (e.g. 0 .. 1000 ppm), got {node.get('type')!r}", line)
             return None
-        lu, hu = low_q.unit or high_q.unit, high_q.unit or low_q.unit
-        if lu != hu:
-            if lu in TIME_TO_MS and hu in TIME_TO_MS:
-                low_v, high_v, unit = float(low_q.value * TIME_TO_MS[lu]), float(high_q.value * TIME_TO_MS[hu]), "ms"
-            else:
-                return self.error(f"range bounds have incompatible units ({lu!r} vs {hu!r})", line)
+        low_q = self._parse_quantity(node["low"], line)
+        high_q = self._parse_quantity(node["high"], line)
+        if low_q is None or high_q is None:
+            return None
+        bounds = self._range_bounds_in_common_unit(low_q, high_q, line)
+        if bounds is None:
+            return None
+        low, high, unit = bounds
+        if low >= high:
+            self.error(f"range lower bound ({low}) must be less than upper bound ({high})", line)
+            return None
+        return RangeValue(low, high, unit)
+
+    def _range_bounds_in_common_unit(
+        self, low_q: QuantityValue, high_q: QuantityValue, line: int | None
+    ) -> tuple[float, float, str | None] | None:
+        # A bound without a unit takes the other bound's unit: "0 .. 1000 ppm".
+        low_unit = low_q.unit or high_q.unit
+        high_unit = high_q.unit or low_q.unit
+        if low_unit == high_unit:
+            return float(low_q.value), float(high_q.value), high_unit
+        if low_unit in TIME_TO_MS and high_unit in TIME_TO_MS:
+            low_ms = float(low_q.value * TIME_TO_MS[low_unit])
+            high_ms = float(high_q.value * TIME_TO_MS[high_unit])
+            return low_ms, high_ms, "ms"
+        self.error(f"range bounds have incompatible units ({low_unit!r} vs {high_unit!r})", line)
+        return None
+
+    def _parse_duration_ms(self, node: dict, label: str, line: int | None, positive: bool = False) -> int | None:
+        q = self._parse_quantity(node, line)
+        if q is None:
+            return None
+        if q.unit not in TIME_TO_MS:
+            self.error(f"{label} requires a time unit (ms, s, min), got {q.unit!r}", line)
+            return None
+        if positive:
+            too_small = q.value <= 0
+            requirement = "greater than 0"
         else:
-            low_v, high_v, unit = float(low_q.value), float(high_q.value), hu
-        if low_v >= high_v:
-            return self.error(f"range lower bound ({low_v}) must be less than upper bound ({high_v})", line)
-        return RangeValue(low_v, high_v, unit)
+            too_small = q.value < 0
+            requirement = "non-negative"
+        if too_small:
+            self.error(f"{label} must be {requirement}", line)
+            return None
+        return int(round(q.value * TIME_TO_MS[q.unit]))
 
-    def _check_board_pin(self, pin: str, role: str, line: int | None) -> str | None:
+    # ---------- Pins ----------
+
+    def _board_pin_expr(self, pin: str, role: str, line: int | None) -> str | None:
+        """Return the Arduino C++ expression for `pin`, or record why the board cannot use it."""
         if self.board == "uno":
-            if pin.startswith("D"):
-                num = int(pin[1:])
-                if not (0 <= num <= 13):
-                    return self.error(f"invalid Arduino Uno digital pin {pin!r} (valid: D0..D13)", line)
-                if role == "analog":
-                    return self.error(f"pin {pin!r} is digital-only on uno; analog sensor requires A0..A5", line)
-                return str(num)
-            if pin.startswith("A") and 0 <= int(pin[1:]) <= 5:
-                return pin
-            return self.error(f"pin {pin!r} is not valid for board 'uno' (use D0..D13 or A0..A5)", line)
-
-        if not pin.startswith("GPIO"):
-            return self.error(f"pin {pin!r} is not valid for board 'esp32' (use GPIO<n>)", line)
-        num = int(pin[4:])
-        if not (0 <= num <= 39) or num in ESP32_INVALID:
-            return self.error(f"invalid ESP32 pin {pin!r}", line)
-        if num in ESP32_FLASH:
-            return self.error(f"pin {pin!r} is reserved for SPI flash on esp32", line)
-        if role == "output" and num in ESP32_INPUT_ONLY:
-            return self.error(f"pin {pin!r} is input-only on esp32 and cannot be used for output", line)
-        if role == "analog" and num not in ESP32_ADC:
-            return self.error(f"pin {pin!r} does not support ADC analog input on esp32", line)
-        return str(num)
+            problem = uno_pin_problem(pin, role)
+        else:
+            problem = esp32_pin_problem(pin, role)
+        if problem is not None:
+            self.error(problem, line)
+            return None
+        return arduino_pin_expr(pin)
 
     def _claim_pin(self, pin: str, role: str, owner: str, line: int | None) -> PinRef | None:
-        expr = self._check_board_pin(pin, role, line)
+        """Validate `pin` for the board and record `owner` as its only user in the pin map."""
+        expr = self._board_pin_expr(pin, role, line)
         if expr is None:
             return None
         if pin in self.symbols.pins:
-            prev = self.symbols.pins[pin]
-            loc = f" (line {prev.line})" if prev.line is not None else ""
-            return self.error(f"pin conflict: {pin} used by {owner} is already assigned to {prev.owner}{loc}", line)
+            previous = self.symbols.pins[pin]
+            self.error(
+                f"pin conflict: {pin} used by {owner} is already assigned to {previous.owner}{line_suffix(previous.line)}",
+                line,
+            )
+            return None
         if pin in BOARD_SPECS[self.board]["uart_pins"]:
             self.warn(f"pin {pin} used by {owner} is a UART Serial pin on {self.board}", line)
         ref = PinRef(pin, expr, role, owner, line)
         self.symbols.pins[pin] = ref
         return ref
 
+    # ---------- Properties ----------
+
     def _collect_props(self, props_list: list[dict], owner: str, allowed: set[str] | None = None) -> dict[str, dict]:
         props: dict[str, dict] = {}
-        for p in props_list:
-            if p["name"] in props:
-                self.error(f"duplicate property {p['name']!r} in {owner}", p.get("line"))
+        for prop in props_list:
+            if prop["name"] in props:
+                self.error(f"duplicate property {prop['name']!r} in {owner}", prop.get("line"))
             else:
-                props[p["name"]] = p
+                props[prop["name"]] = prop
         if allowed is not None:
-            self._check_allowed(props, allowed, owner)
+            self._report_unexpected_props(props, allowed, owner)
         return props
 
-    def _check_allowed(self, props: dict[str, dict], allowed: set[str], owner: str) -> None:
-        for k, p in props.items():
-            if k not in allowed:
-                self.error(f"unexpected property {k!r} on {owner} (allowed: {', '.join(sorted(allowed))})", p.get("line"))
+    def _report_unexpected_props(self, props: dict[str, dict], allowed: set[str], owner: str) -> None:
+        for name, prop in props.items():
+            if name not in allowed:
+                self.error(f"unexpected property {name!r} on {owner} (allowed: {', '.join(sorted(allowed))})", prop.get("line"))
 
     def _prop_pin(self, props: dict[str, dict], key: str, role: str, owner: str) -> PinRef | None:
-        p = props[key]
-        if p["value"].get("type") != "pin":
-            return self.error(f"{owner} {key!r} must be a pin", p.get("line"))
-        return self._claim_pin(p["value"]["pin"], role, f"{owner} ({key})", p.get("line"))
+        prop = props[key]
+        if prop["value"].get("type") != "pin":
+            self.error(f"{owner} {key!r} must be a pin", prop.get("line"))
+            return None
+        return self._claim_pin(prop["value"]["pin"], role, f"{owner} ({key})", prop.get("line"))
 
     def _prop_int(self, props: dict[str, dict], key: str, owner: str, default: int | None = 1, min_val: int = 1) -> int | None:
         if key not in props:
             return default
-        p = props[key]
-        q = self._parse_quantity(p["value"], p.get("line"))
-        if q is None or q.unit is not None or not isinstance(q.value, int) or q.value < min_val:
-            self.error(f"{owner} {key!r} must be an integer >= {min_val} without units", p.get("line"))
+        prop = props[key]
+        q = self._parse_quantity(prop["value"], prop.get("line"))
+        is_valid = q is not None and q.unit is None and isinstance(q.value, int) and q.value >= min_val
+        if not is_valid:
+            self.error(f"{owner} {key!r} must be an integer >= {min_val} without units", prop.get("line"))
             return default
         return q.value
-
-    def _parse_time_node(self, node: dict, label: str, line: int | None, positive: bool = False) -> int | None:
-        q = self._parse_quantity(node, line)
-        if q is None:
-            return None
-        if q.unit not in TIME_TO_MS:
-            return self.error(f"{label} requires a time unit (ms, s, min), got {q.unit!r}", line)
-        if (positive and q.value <= 0) or (not positive and q.value < 0):
-            return self.error(f"{label} must be {'greater than 0' if positive else 'non-negative'}", line)
-        return int(round(q.value * TIME_TO_MS[q.unit]))
 
     def _prop_time_ms(self, props: dict[str, dict], key: str, owner: str, default: int = 0, positive: bool = False) -> int:
         if key not in props:
             return default
-        p = props[key]
-        ms = self._parse_time_node(p["value"], f"{owner} {key!r}", p.get("line"), positive=positive)
-        return default if ms is None else ms
+        prop = props[key]
+        ms = self._parse_duration_ms(prop["value"], f"{owner} {key!r}", prop.get("line"), positive=positive)
+        if ms is None:
+            return default
+        return ms
 
     def _prop_bool(self, props: dict[str, dict], key: str, owner: str, default: bool = False) -> bool:
         if key not in props:
             return default
-        p = props[key]
-        if p["value"].get("type") != "bool":
-            self.error(f"{owner} {key!r} must be true or false", p.get("line"))
+        prop = props[key]
+        if prop["value"].get("type") != "bool":
+            self.error(f"{owner} {key!r} must be true or false", prop.get("line"))
             return default
-        return p["value"]["value"]
+        return prop["value"]["value"]
+
+    # ---------- Symbols ----------
 
     def _check_unique(self, name: str, kind: str, line: int | None) -> bool:
         existing = self.symbols.lookup_kind(name)
@@ -265,270 +397,462 @@ class SemanticAnalyzer:
         return True
 
     def _lookup(self, name: str, kind: str, line: int | None):
-        table = {"const": self.symbols.consts, "sensor": self.symbols.sensors, "actuator": self.symbols.actuators}[kind]
+        table = self.symbols.table_for(kind)
         if name in table:
             return table[name]
-        other = self.symbols.lookup_kind(name)
+        other_kind = self.symbols.lookup_kind(name)
         label = "constant" if kind == "const" else kind
-        return self.error(f"{name!r} is a {other}, expected a {label}" if other else f"undeclared {label} {name!r}", line)
+        if other_kind:
+            self.error(f"{name!r} is a {other_kind}, expected a {label}", line)
+        else:
+            self.error(f"undeclared {label} {name!r}", line)
+        return None
 
-    # ---------- Pass 1: Declarations ----------
+    # ---------- Pass 1: config & const ----------
 
     def _analyze_config(self, decl: dict) -> None:
-        allowed = {"sensor_period", "lcd_period", "status_period", "ir_pin", "ir_next", "ir_prev", "clean_btn", "baud_rate"}
-        props = self._collect_props(decl["props"], "config", allowed=allowed)
-        self.config.sensor_period_ms = self._prop_time_ms(props, "sensor_period", "config", default=500, positive=True)
-        self.config.lcd_period_ms = self._prop_time_ms(props, "lcd_period", "config", default=500, positive=True)
-        self.config.status_period_ms = self._prop_time_ms(props, "status_period", "config", default=2000, positive=True)
-        self.config.baud_rate = self._prop_int(props, "baud_rate", "config", default=self.config.baud_rate)
+        props = self._collect_props(decl["props"], "config", allowed=CONFIG_PROPS)
+        cfg = self.config
+        cfg.sensor_period_ms = self._prop_time_ms(props, "sensor_period", "config", default=cfg.sensor_period_ms, positive=True)
+        cfg.lcd_period_ms = self._prop_time_ms(props, "lcd_period", "config", default=cfg.lcd_period_ms, positive=True)
+        cfg.status_period_ms = self._prop_time_ms(props, "status_period", "config", default=cfg.status_period_ms, positive=True)
+        cfg.baud_rate = self._prop_int(props, "baud_rate", "config", default=cfg.baud_rate)
         if "ir_pin" in props:
-            self.config.ir_pin = self._prop_pin(props, "ir_pin", "input", "config")
+            cfg.ir_pin = self._prop_pin(props, "ir_pin", "input", "config")
         if "clean_btn" in props:
-            self.config.clean_btn = self._prop_pin(props, "clean_btn", "input", "config")
-        self.config.ir_next = self._prop_int(props, "ir_next", "config", default=0x15, min_val=0)
-        self.config.ir_prev = self._prop_int(props, "ir_prev", "config", default=0x07, min_val=0)
-        if self.config.ir_next == self.config.ir_prev and ("ir_next" in props or "ir_prev" in props):
-            self.error(f"config 'ir_next' and 'ir_prev' cannot use the same IR code (0x{self.config.ir_next:02X})",
-                       props.get("ir_prev", props.get("ir_next")).get("line"))
+            cfg.clean_btn = self._prop_pin(props, "clean_btn", "input", "config")
+        cfg.ir_next = self._prop_int(props, "ir_next", "config", default=cfg.ir_next, min_val=0)
+        cfg.ir_prev = self._prop_int(props, "ir_prev", "config", default=cfg.ir_prev, min_val=0)
+        self._check_ir_codes_differ(props)
+
+    def _check_ir_codes_differ(self, props: dict[str, dict]) -> None:
+        if self.config.ir_next != self.config.ir_prev:
+            return
+        if "ir_next" not in props and "ir_prev" not in props:
+            return
+        reported_prop = props.get("ir_prev", props.get("ir_next"))
+        self.error(f"config 'ir_next' and 'ir_prev' cannot use the same IR code (0x{self.config.ir_next:02X})",
+                   reported_prop.get("line"))
 
     def _analyze_const(self, decl: dict) -> None:
-        name, line = decl["name"], decl.get("line")
-        if self._check_unique(name, "const", line):
-            if (q := self._parse_quantity(decl["value"], line)) is not None:
-                self.symbols.consts[name] = ConstSymbol(name, q)
+        name = decl["name"]
+        line = decl.get("line")
+        if not self._check_unique(name, "const", line):
+            return
+        quantity = self._parse_quantity(decl["value"], line)
+        if quantity is not None:
+            self.symbols.consts[name] = ConstSymbol(name, quantity)
+
+    # ---------- Pass 1: sensors ----------
 
     def _analyze_sensor(self, decl: dict) -> None:
-        name, line = decl["name"], decl.get("line")
+        name = decl["name"]
+        line = decl.get("line")
         owner = f"sensor {name!r}"
         if not self._check_unique(name, "sensor", line):
             return
         props = self._collect_props(decl["props"], owner)
         if not props:
-            return self.error(f"{owner} has no properties", line)
+            self.error(f"{owner} has no properties", line)
+            return
+        symbol = self._build_sensor(name, owner, props, line)
+        if symbol is not None:
+            self.symbols.sensors[name] = symbol
 
+    def _build_sensor(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> SensorSymbol | None:
+        # The sensor kind is inferred from its properties, checked in this order.
         if "trig" in props or "echo" in props:
-            self._check_allowed(props, {"trig", "echo", "full", "empty", "warmup"}, f"ultrasonic {owner}")
-            if "trig" not in props or "echo" not in props:
-                return self.error(f"ultrasonic {owner} requires both 'trig' and 'echo' pins", line)
-            trig, echo = self._prop_pin(props, "trig", "output", owner), self._prop_pin(props, "echo", "input", owner)
-            full_cm, empty_cm, unit = None, None, "cm"
-            if ("full" in props) != ("empty" in props):
-                self.error(f"ultrasonic {owner} must define both 'full' and 'empty' together", line)
-            elif "full" in props:
-                fq = self._parse_quantity(props["full"]["value"], props["full"].get("line"))
-                eq = self._parse_quantity(props["empty"]["value"], props["empty"].get("line"))
-                if fq and eq:
-                    if fq.unit != "cm" or eq.unit != "cm":
-                        self.error(f"{owner} 'full' and 'empty' must use unit 'cm'", line)
-                    elif fq.value <= 0 or eq.value <= 0:
-                        self.error(f"{owner} 'full' and 'empty' distances must be positive", line)
-                    elif fq.value >= eq.value:
-                        self.error(f"{owner} 'full' ({fq.value} cm) must be less than 'empty' ({eq.value} cm)", line)
-                    else:
-                        full_cm, empty_cm, unit = float(fq.value), float(eq.value), "%"
-            self.symbols.sensors[name] = SensorSymbol(
-                name, "ultrasonic", unit,
-                {"trig": trig, "echo": echo, "full_cm": full_cm, "empty_cm": empty_cm, "warmup_ms": self._prop_time_ms(props, "warmup", owner)},
-            )
-        elif "clean_air" in props:
-            self._check_allowed(props, {"pin", "clean_air", "warmup", "smoothing", "samples", "max"}, f"MQ gas {owner}")
-            if "pin" not in props:
-                return self.error(f"gas {owner} requires a 'pin' property", line)
-            pin = self._prop_pin(props, "pin", "analog", owner)
-            ca_p = props["clean_air"]
-            ca_q = self._parse_quantity(ca_p["value"], ca_p.get("line"))
-            clean_air = 420.0
-            if ca_q is not None:
-                if ca_q.unit != "ppm" or ca_q.value <= 0:
-                    self.error(f"{owner} 'clean_air' must be a positive quantity in 'ppm'", ca_p.get("line"))
-                else:
-                    clean_air = float(ca_q.value)
-            smoothing = 0.3
-            if "smoothing" in props:
-                sm_q = self._parse_quantity(props["smoothing"]["value"], props["smoothing"].get("line"))
-                if sm_q is None or sm_q.unit is not None or not (0 < sm_q.value <= 1):
-                    self.error(f"{owner} 'smoothing' must be a unitless number in (0, 1]", props["smoothing"].get("line"))
-                else:
-                    smoothing = float(sm_q.value)
-            max_ppm = 9999.0
-            if "max" in props:
-                mx_q = self._parse_quantity(props["max"]["value"], props["max"].get("line"))
-                if mx_q is None or mx_q.unit != "ppm" or mx_q.value <= 0:
-                    self.error(f"{owner} 'max' must be a positive quantity in 'ppm'", props["max"].get("line"))
-                else:
-                    max_ppm = float(mx_q.value)
-            self.symbols.sensors[name] = SensorSymbol(
-                name, "gas_mq135", "ppm",
-                {
-                    "pin": pin,
-                    "clean_air_ppm": clean_air,
-                    "smoothing": smoothing,
-                    "samples": self._prop_int(props, "samples", owner, default=16),
-                    "max_ppm": max_ppm,
-                    "warmup_ms": self._prop_time_ms(props, "warmup", owner),
-                },
-            )
-        elif "range" in props:
-            self._check_allowed(props, {"pin", "range", "warmup"}, f"analog {owner}")
-            if "pin" not in props:
-                return self.error(f"analog {owner} requires a 'pin' property", line)
-            pin = self._prop_pin(props, "pin", "analog", owner)
-            rng = self._parse_range(props["range"]["value"], props["range"].get("line"))
-            self.symbols.sensors[name] = SensorSymbol(
-                name, "analog_mapped", rng.unit if rng else None,
-                {"pin": pin, "range": rng, "warmup_ms": self._prop_time_ms(props, "warmup", owner)},
-            )
-        elif "per_visitor" in props:
-            self._check_allowed(props, {"pin", "per_visitor", "active_low", "cooldown", "debounce"}, f"counter {owner}")
-            if "pin" not in props:
-                return self.error(f"counter {owner} requires a 'pin' property", line)
-            self.symbols.sensors[name] = SensorSymbol(
-                name, "counter", None,
-                {
-                    "pin": self._prop_pin(props, "pin", "input", owner),
-                    "per_visitor": self._prop_int(props, "per_visitor", owner),
-                    "active_low": self._prop_bool(props, "active_low", owner, default=False),
-                    "cooldown_ms": self._prop_time_ms(props, "cooldown", owner, default=100),
-                    "debounce_ms": self._prop_time_ms(props, "debounce", owner, default=50),
-                    "warmup_ms": 0,
-                },
-            )
-        elif "pin" in props:
-            self._check_allowed(props, {"pin", "warmup"}, owner)
-            is_analog = props["pin"]["value"].get("type") == "pin" and props["pin"]["value"]["pin"].startswith("A")
-            pin = self._prop_pin(props, "pin", "analog" if is_analog else "input", owner)
-            self.symbols.sensors[name] = SensorSymbol(
-                name, "generic_pin", None, {"pin": pin, "is_analog": is_analog, "warmup_ms": self._prop_time_ms(props, "warmup", owner)}
-            )
-        else:
-            self.error(f"{owner} must specify either 'pin' or ultrasonic 'trig'/'echo' pins", line)
+            return self._build_ultrasonic_sensor(name, owner, props, line)
+        if "clean_air" in props:
+            return self._build_gas_sensor(name, owner, props, line)
+        if "range" in props:
+            return self._build_analog_sensor(name, owner, props, line)
+        if "per_visitor" in props:
+            return self._build_counter_sensor(name, owner, props, line)
+        if "pin" in props:
+            return self._build_generic_pin_sensor(name, owner, props)
+        self.error(f"{owner} must specify either 'pin' or ultrasonic 'trig'/'echo' pins", line)
+        return None
+
+    def _build_ultrasonic_sensor(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> SensorSymbol | None:
+        self._report_unexpected_props(props, ULTRASONIC_PROPS, f"ultrasonic {owner}")
+        if "trig" not in props or "echo" not in props:
+            self.error(f"ultrasonic {owner} requires both 'trig' and 'echo' pins", line)
+            return None
+        trig = self._prop_pin(props, "trig", "output", owner)
+        echo = self._prop_pin(props, "echo", "input", owner)
+        full_cm, empty_cm = self._ultrasonic_fill_levels(owner, props, line)
+        unit = "%" if full_cm is not None else "cm"
+        warmup_ms = self._prop_time_ms(props, "warmup", owner)
+        return SensorSymbol(
+            name, "ultrasonic", unit,
+            {"trig": trig, "echo": echo, "full_cm": full_cm, "empty_cm": empty_cm, "warmup_ms": warmup_ms},
+        )
+
+    def _ultrasonic_fill_levels(self, owner: str, props: dict[str, dict], line: int | None) -> tuple[float | None, float | None]:
+        """Valid 'full'/'empty' distances make the sensor report a fill %; otherwise (None, None) and it reports cm."""
+        has_full = "full" in props
+        has_empty = "empty" in props
+        if has_full != has_empty:
+            self.error(f"ultrasonic {owner} must define both 'full' and 'empty' together", line)
+            return None, None
+        if not has_full:
+            return None, None
+        full_q = self._parse_quantity(props["full"]["value"], props["full"].get("line"))
+        empty_q = self._parse_quantity(props["empty"]["value"], props["empty"].get("line"))
+        if full_q is None or empty_q is None:
+            return None, None
+        if not self._fill_levels_valid(owner, full_q, empty_q, line):
+            return None, None
+        return float(full_q.value), float(empty_q.value)
+
+    def _fill_levels_valid(self, owner: str, full_q: QuantityValue, empty_q: QuantityValue, line: int | None) -> bool:
+        if full_q.unit != "cm" or empty_q.unit != "cm":
+            self.error(f"{owner} 'full' and 'empty' must use unit 'cm'", line)
+            return False
+        if full_q.value <= 0 or empty_q.value <= 0:
+            self.error(f"{owner} 'full' and 'empty' distances must be positive", line)
+            return False
+        if full_q.value >= empty_q.value:
+            self.error(f"{owner} 'full' ({full_q.value} cm) must be less than 'empty' ({empty_q.value} cm)", line)
+            return False
+        return True
+
+    def _build_gas_sensor(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> SensorSymbol | None:
+        self._report_unexpected_props(props, GAS_PROPS, f"MQ gas {owner}")
+        if "pin" not in props:
+            self.error(f"gas {owner} requires a 'pin' property", line)
+            return None
+        pin = self._prop_pin(props, "pin", "analog", owner)
+        clean_air_ppm = self._gas_clean_air_ppm(owner, props["clean_air"])
+        smoothing = self._gas_smoothing(owner, props)
+        max_ppm = self._gas_max_ppm(owner, props)
+        samples = self._prop_int(props, "samples", owner, default=16)
+        warmup_ms = self._prop_time_ms(props, "warmup", owner)
+        return SensorSymbol(
+            name, "gas_mq135", "ppm",
+            {
+                "pin": pin,
+                "clean_air_ppm": clean_air_ppm,
+                "smoothing": smoothing,
+                "samples": samples,
+                "max_ppm": max_ppm,
+                "warmup_ms": warmup_ms,
+            },
+        )
+
+    def _gas_clean_air_ppm(self, owner: str, prop: dict) -> float:
+        default = 420.0
+        q = self._parse_quantity(prop["value"], prop.get("line"))
+        if q is None:
+            return default
+        if q.unit != "ppm" or q.value <= 0:
+            self.error(f"{owner} 'clean_air' must be a positive quantity in 'ppm'", prop.get("line"))
+            return default
+        return float(q.value)
+
+    def _gas_smoothing(self, owner: str, props: dict[str, dict]) -> float:
+        default = 0.3
+        if "smoothing" not in props:
+            return default
+        prop = props["smoothing"]
+        q = self._parse_quantity(prop["value"], prop.get("line"))
+        is_valid = q is not None and q.unit is None and 0 < q.value <= 1
+        if not is_valid:
+            self.error(f"{owner} 'smoothing' must be a unitless number in (0, 1]", prop.get("line"))
+            return default
+        return float(q.value)
+
+    def _gas_max_ppm(self, owner: str, props: dict[str, dict]) -> float:
+        default = 9999.0
+        if "max" not in props:
+            return default
+        prop = props["max"]
+        q = self._parse_quantity(prop["value"], prop.get("line"))
+        is_valid = q is not None and q.unit == "ppm" and q.value > 0
+        if not is_valid:
+            self.error(f"{owner} 'max' must be a positive quantity in 'ppm'", prop.get("line"))
+            return default
+        return float(q.value)
+
+    def _build_analog_sensor(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> SensorSymbol | None:
+        self._report_unexpected_props(props, ANALOG_PROPS, f"analog {owner}")
+        if "pin" not in props:
+            self.error(f"analog {owner} requires a 'pin' property", line)
+            return None
+        pin = self._prop_pin(props, "pin", "analog", owner)
+        value_range = self._parse_range(props["range"]["value"], props["range"].get("line"))
+        unit = value_range.unit if value_range is not None else None
+        warmup_ms = self._prop_time_ms(props, "warmup", owner)
+        return SensorSymbol(name, "analog_mapped", unit, {"pin": pin, "range": value_range, "warmup_ms": warmup_ms})
+
+    def _build_counter_sensor(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> SensorSymbol | None:
+        self._report_unexpected_props(props, COUNTER_PROPS, f"counter {owner}")
+        if "pin" not in props:
+            self.error(f"counter {owner} requires a 'pin' property", line)
+            return None
+        return SensorSymbol(
+            name, "counter", None,
+            {
+                "pin": self._prop_pin(props, "pin", "input", owner),
+                "per_visitor": self._prop_int(props, "per_visitor", owner),
+                "active_low": self._prop_bool(props, "active_low", owner, default=False),
+                "cooldown_ms": self._prop_time_ms(props, "cooldown", owner, default=100),
+                "debounce_ms": self._prop_time_ms(props, "debounce", owner, default=50),
+                "warmup_ms": 0,
+            },
+        )
+
+    def _build_generic_pin_sensor(self, name: str, owner: str, props: dict[str, dict]) -> SensorSymbol:
+        self._report_unexpected_props(props, GENERIC_PIN_PROPS, owner)
+        pin_value = props["pin"]["value"]
+        is_analog = pin_value.get("type") == "pin" and pin_value["pin"].startswith("A")
+        role = "analog" if is_analog else "input"
+        pin = self._prop_pin(props, "pin", role, owner)
+        warmup_ms = self._prop_time_ms(props, "warmup", owner)
+        return SensorSymbol(name, "generic_pin", None, {"pin": pin, "is_analog": is_analog, "warmup_ms": warmup_ms})
+
+    # ---------- Pass 1: actuators ----------
 
     def _analyze_actuator(self, decl: dict) -> None:
-        name, line = decl["name"], decl.get("line")
+        name = decl["name"]
+        line = decl.get("line")
         owner = f"actuator {name!r}"
         if not self._check_unique(name, "actuator", line):
             return
         props = self._collect_props(decl["props"], owner)
         if not props:
-            return self.error(f"{owner} has no properties", line)
+            self.error(f"{owner} has no properties", line)
+            return
         if "address" in props and "pin" in props:
-            return self.error(f"{owner} cannot specify both 'pin' and I2C 'address'", line)
+            self.error(f"{owner} cannot specify both 'pin' and I2C 'address'", line)
+            return
+        symbol = self._build_actuator(name, owner, props, line)
+        if symbol is not None:
+            self.symbols.actuators[name] = symbol
 
+    def _build_actuator(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> ActuatorSymbol | None:
         if "address" in props:
-            self._check_allowed(props, {"address", "cols", "rows"}, f"I2C LCD {owner}")
-            addr = self._prop_int(props, "address", owner, default=None, min_val=0)
-            addr_line = props["address"].get("line")
-            if addr is not None:
-                if not (0x08 <= addr <= 0x77):
-                    self.error(f"{owner} I2C address 0x{addr:02X} is out of valid 7-bit range (0x08..0x77)", addr_line)
-                elif any(a.actuator_kind == "lcd" and a.props["address"] == addr for a in self.symbols.actuators.values()):
-                    self.error(f"I2C address conflict: 0x{addr:02X} on {owner} is already in use", addr_line)
-            for label, i2c_pin in zip(("I2C SDA", "I2C SCL"), BOARD_SPECS[self.board]["i2c_pins"]):
-                if not (i2c_pin in self.symbols.pins and self.symbols.pins[i2c_pin].role == "i2c"):
-                    self._claim_pin(i2c_pin, "i2c", f"{owner} ({label})", line)
-            self.symbols.actuators[name] = ActuatorSymbol(
-                name, "lcd", {"address": addr or 0x27, "cols": self._prop_int(props, "cols", owner, 16), "rows": self._prop_int(props, "rows", owner, 2)}
-            )
-        elif "pin" in props:
-            self._check_allowed(props, {"pin", "active_low", "led"}, f"digital {owner}")
-            led_ref = self._prop_pin(props, "led", "output", owner) if "led" in props else None
-            self.symbols.actuators[name] = ActuatorSymbol(
-                name, "digital",
-                {"pin": self._prop_pin(props, "pin", "output", owner), "active_low": self._prop_bool(props, "active_low", owner), "led": led_ref},
-            )
-        else:
-            self.error(f"{owner} must specify either 'pin' or I2C 'address'", line)
+            return self._build_lcd_actuator(name, owner, props, line)
+        if "pin" in props:
+            return self._build_digital_actuator(name, owner, props)
+        self.error(f"{owner} must specify either 'pin' or I2C 'address'", line)
+        return None
 
-    # ---------- Pass 2: Rules ----------
+    def _build_lcd_actuator(self, name: str, owner: str, props: dict[str, dict], line: int | None) -> ActuatorSymbol:
+        self._report_unexpected_props(props, LCD_PROPS, f"I2C LCD {owner}")
+        address = self._prop_int(props, "address", owner, default=None, min_val=0)
+        if address is not None:
+            self._check_lcd_address(address, owner, props["address"].get("line"))
+        self._claim_i2c_pins(owner, line)
+        cols = self._prop_int(props, "cols", owner, 16)
+        rows = self._prop_int(props, "rows", owner, 2)
+        return ActuatorSymbol(name, "lcd", {"address": address or DEFAULT_LCD_ADDRESS, "cols": cols, "rows": rows})
 
-    def _require_digital(self, name: str, line: int | None) -> ActuatorSymbol | None:
-        act = self._lookup(name, "actuator", line)
-        if act is not None and act.actuator_kind != "digital":
-            return self.error(f"actuator {name!r} is of kind {act.actuator_kind!r} and cannot be switched on/off", line)
-        return act
+    def _check_lcd_address(self, address: int, owner: str, line: int | None) -> None:
+        if not (0x08 <= address <= 0x77):
+            self.error(f"{owner} I2C address 0x{address:02X} is out of valid 7-bit range (0x08..0x77)", line)
+            return
+        if self._lcd_address_in_use(address):
+            self.error(f"I2C address conflict: 0x{address:02X} on {owner} is already in use", line)
+
+    def _lcd_address_in_use(self, address: int) -> bool:
+        return any(
+            a.actuator_kind == "lcd" and a.props["address"] == address
+            for a in self.symbols.actuators.values()
+        )
+
+    def _claim_i2c_pins(self, owner: str, line: int | None) -> None:
+        # All I2C devices share the board's SDA/SCL pins, so only the first device claims them.
+        sda_scl_pins = BOARD_SPECS[self.board]["i2c_pins"]
+        for label, i2c_pin in zip(("I2C SDA", "I2C SCL"), sda_scl_pins):
+            already_i2c = i2c_pin in self.symbols.pins and self.symbols.pins[i2c_pin].role == "i2c"
+            if not already_i2c:
+                self._claim_pin(i2c_pin, "i2c", f"{owner} ({label})", line)
+
+    def _build_digital_actuator(self, name: str, owner: str, props: dict[str, dict]) -> ActuatorSymbol:
+        self._report_unexpected_props(props, DIGITAL_ACTUATOR_PROPS, f"digital {owner}")
+        led = None
+        if "led" in props:
+            led = self._prop_pin(props, "led", "output", owner)
+        pin = self._prop_pin(props, "pin", "output", owner)
+        active_low = self._prop_bool(props, "active_low", owner)
+        return ActuatorSymbol(name, "digital", {"pin": pin, "active_low": active_low, "led": led})
+
+    # ---------- Pass 2: thresholds ----------
+
+    def _lookup_switchable_actuator(self, name: str, line: int | None) -> ActuatorSymbol | None:
+        actuator = self._lookup(name, "actuator", line)
+        if actuator is None:
+            return None
+        if actuator.actuator_kind != "digital":
+            self.error(f"actuator {name!r} is of kind {actuator.actuator_kind!r} and cannot be switched on/off", line)
+            return None
+        return actuator
 
     def _resolve_threshold(self, node: dict, sensor: SensorSymbol, line: int | None) -> ResolvedThreshold | None:
-        const_name = None
-        if node["type"] == "const_ref":
-            if (sym := self._lookup(node["name"], "const", line)) is None:
-                return None
-            q, const_name = sym.quantity, sym.name
-        elif (q := self._parse_quantity(node, line)) is None:
+        source = self._threshold_quantity(node, line)
+        if source is None:
             return None
+        quantity, const_name = source
+        aligned = self._align_threshold_unit(quantity, sensor, line)
+        if aligned is None:
+            return None
+        self._warn_if_threshold_out_of_range(aligned.value, sensor, line)
+        return ResolvedThreshold(aligned.value, aligned.unit, const_name)
 
-        val, unit = q.value, q.unit
-        if sensor.unit != unit:
-            if sensor.unit in TIME_TO_MS and unit in TIME_TO_MS:
-                val, unit = int(round(val * TIME_TO_MS[unit])), "ms"
-            else:
-                return self.error(f"unit mismatch for sensor {sensor.name!r}: expected {sensor.unit!r}, got {unit!r}", line)
+    def _threshold_quantity(self, node: dict, line: int | None) -> tuple[QuantityValue, str | None] | None:
+        """A threshold is a literal quantity or a constant name. Returns (quantity, const name or None)."""
+        if node["type"] == "const_ref":
+            const = self._lookup(node["name"], "const", line)
+            if const is None:
+                return None
+            return const.quantity, const.name
+        quantity = self._parse_quantity(node, line)
+        if quantity is None:
+            return None
+        return quantity, None
 
-        if sensor.unit == "%" and not (0 <= val <= 100):
-            self.warn(f"threshold {val}% for sensor {sensor.name!r} is outside 0..100%", line)
-        elif sensor.sensor_kind == "analog_mapped" and (rng := sensor.props.get("range")) and not (rng.low <= val <= rng.high):
-            self.warn(f"threshold {val} for sensor {sensor.name!r} is outside declared range {rng.low}..{rng.high}", line)
-        return ResolvedThreshold(val, unit, const_name)
+    def _align_threshold_unit(self, quantity: QuantityValue, sensor: SensorSymbol, line: int | None) -> QuantityValue | None:
+        # A time threshold whose unit differs from the sensor's is converted to ms,
+        # whatever time unit the sensor itself uses.
+        if quantity.unit == sensor.unit:
+            return quantity
+        if sensor.unit in TIME_TO_MS and quantity.unit in TIME_TO_MS:
+            value_ms = int(round(quantity.value * TIME_TO_MS[quantity.unit]))
+            return QuantityValue(value_ms, "ms")
+        self.error(f"unit mismatch for sensor {sensor.name!r}: expected {sensor.unit!r}, got {quantity.unit!r}", line)
+        return None
+
+    def _warn_if_threshold_out_of_range(self, value: int | float, sensor: SensorSymbol, line: int | None) -> None:
+        if sensor.unit == "%" and not (0 <= value <= 100):
+            self.warn(f"threshold {value}% for sensor {sensor.name!r} is outside 0..100%", line)
+            return
+        if sensor.sensor_kind != "analog_mapped":
+            return
+        value_range = sensor.props.get("range")
+        if value_range is not None and not (value_range.low <= value <= value_range.high):
+            self.warn(
+                f"threshold {value} for sensor {sensor.name!r} is outside declared range {value_range.low}..{value_range.high}",
+                line,
+            )
+
+    # ---------- Pass 2: if rules ----------
 
     def _analyze_if(self, item: dict) -> IfRule | None:
         line = item.get("line")
         sensor = self._lookup(item["sensor"], "sensor", line)
-        threshold = self._resolve_threshold(item["threshold"], sensor, line) if sensor else None
-        lcds = [a for a in self.symbols.actuators.values() if a.actuator_kind == "lcd"]
+        threshold = None
+        if sensor is not None:
+            threshold = self._resolve_threshold(item["threshold"], sensor, line)
+        actions = self._analyze_actions(item["actions"], line)
+        if sensor is None or threshold is None:
+            return None
+        return IfRule(sensor.name, item["op"], threshold, actions)
+
+    def _analyze_actions(self, action_nodes: list[dict], line: int | None) -> list[SwitchAction | AlertAction]:
         actions: list[SwitchAction | AlertAction] = []
-
-        for act_node in item["actions"]:
-            if act_node["type"] == "switch":
-                if (act := self._require_digital(act_node["target"], line)) is not None:
-                    dur_ms = None
-                    if act_node.get("duration") is not None:
-                        dur_ms = self._parse_time_node(act_node["duration"], f"switch duration on {act.name!r}", line, positive=True)
-                    actions.append(SwitchAction(act.name, act_node["state"], dur_ms))
-            elif act_node["type"] == "alert":
-                msg = act_node["message"]
-                if not msg:
-                    self.warn("empty alert message", line)
-                if lcds:
-                    max_cols = min(a.props["cols"] for a in lcds)
-                    if len(msg) > max_cols:
-                        self.warn(f"alert message {msg!r} ({len(msg)} chars) exceeds LCD width ({max_cols} cols)", line)
-                else:
-                    self.warn(f"alert {msg!r} has no LCD actuator declared; it will output to Serial only", line)
-                actions.append(AlertAction(msg))
-
-        return IfRule(sensor.name, item["op"], threshold, actions) if sensor and threshold else None
-
-    def _analyze_toggle(self, item: dict, toggled: dict[str, int | None]) -> ToggleRule | None:
-        line = item.get("line")
-        target, sensor = self._require_digital(item["target"], line), self._lookup(item["sensor"], "sensor", line)
-        if target is not None:
-            if target.name in toggled:
-                loc = f" (line {toggled[target.name]})" if toggled[target.name] is not None else ""
-                self.error(f"actuator {target.name!r} already has a 'toggle' rule{loc}", line)
+        for node in action_nodes:
+            if node["type"] == "switch":
+                action = self._analyze_switch_action(node, line)
+            elif node["type"] == "alert":
+                action = self._analyze_alert_action(node["message"], line)
             else:
-                toggled[target.name] = line
+                action = None
+            if action is not None:
+                actions.append(action)
+        return actions
 
-        on_dir, off_dir = item["on"]["dir"], item["off"]["dir"]
-        if on_dir == off_dir:
+    def _analyze_switch_action(self, node: dict, line: int | None) -> SwitchAction | None:
+        actuator = self._lookup_switchable_actuator(node["target"], line)
+        if actuator is None:
+            return None
+        duration_ms = None
+        if node.get("duration") is not None:
+            label = f"switch duration on {actuator.name!r}"
+            duration_ms = self._parse_duration_ms(node["duration"], label, line, positive=True)
+        return SwitchAction(actuator.name, node["state"], duration_ms)
+
+    def _analyze_alert_action(self, message: str, line: int | None) -> AlertAction:
+        if not message:
+            self.warn("empty alert message", line)
+        lcds = [a for a in self.symbols.actuators.values() if a.actuator_kind == "lcd"]
+        if not lcds:
+            self.warn(f"alert {message!r} has no LCD actuator declared; it will output to Serial only", line)
+            return AlertAction(message)
+        max_cols = min(a.props["cols"] for a in lcds)
+        if len(message) > max_cols:
+            self.warn(f"alert message {message!r} ({len(message)} chars) exceeds LCD width ({max_cols} cols)", line)
+        return AlertAction(message)
+
+    # ---------- Pass 2: toggle rules ----------
+
+    def _analyze_toggle(self, item: dict, toggle_lines: dict[str, int | None]) -> ToggleRule | None:
+        line = item.get("line")
+        target = self._lookup_switchable_actuator(item["target"], line)
+        sensor = self._lookup(item["sensor"], "sensor", line)
+        if target is not None:
+            self._register_toggle_target(target.name, toggle_lines, line)
+
+        on_dir = item["on"]["dir"]
+        off_dir = item["off"]["dir"]
+        directions_opposite = on_dir != off_dir
+        if not directions_opposite:
             self.error(f"toggle rule for {item['target']!r} must use opposite directions (both are {on_dir!r})", line)
-        on_th = self._resolve_threshold(item["on"]["value"], sensor, line) if sensor else None
-        off_th = self._resolve_threshold(item["off"]["value"], sensor, line) if sensor else None
 
-        if on_th and off_th and on_dir != off_dir:
-            if (on_dir == "above" and off_th.value > on_th.value) or (on_dir == "below" and on_th.value > off_th.value):
-                self.error(f"invalid hysteresis for {item['target']!r}: on {on_dir} {on_th.value} conflicts with off {off_dir} {off_th.value}", line)
+        on_threshold = None
+        off_threshold = None
+        if sensor is not None:
+            on_threshold = self._resolve_threshold(item["on"]["value"], sensor, line)
+            off_threshold = self._resolve_threshold(item["off"]["value"], sensor, line)
+        thresholds_known = on_threshold is not None and off_threshold is not None
+        if thresholds_known and directions_opposite:
+            self._check_hysteresis(item["target"], on_dir, on_threshold, off_dir, off_threshold, line)
 
-        boost_spec = None
+        boost = None
         if item.get("boost") is not None:
-            b = item["boost"]
-            dur_ms = self._parse_time_node(b["duration"], f"boost duration on {item['target']!r}", line, positive=True)
-            b_dir = b["dir"] or on_dir
-            b_th = self._resolve_threshold(b["value"], sensor, line) if (b["value"] and sensor) else on_th
-            if dur_ms is not None and b_th is not None:
-                boost_spec = BoostSpec(b_dir, b_th, dur_ms)
+            boost = self._analyze_boost(item, sensor, on_threshold, line)
 
-        if target and sensor and on_th and off_th and on_dir != off_dir:
-            return ToggleRule(target.name, sensor.name, on_dir, on_th, off_dir, off_th, boost_spec)
-        return None
+        if target is None or sensor is None or not thresholds_known or not directions_opposite:
+            return None
+        return ToggleRule(target.name, sensor.name, on_dir, on_threshold, off_dir, off_threshold, boost)
+
+    def _register_toggle_target(self, name: str, toggle_lines: dict[str, int | None], line: int | None) -> None:
+        if name in toggle_lines:
+            self.error(f"actuator {name!r} already has a 'toggle' rule{line_suffix(toggle_lines[name])}", line)
+            return
+        toggle_lines[name] = line
+
+    def _check_hysteresis(
+        self, target_name: str, on_dir: str, on_threshold: ResolvedThreshold,
+        off_dir: str, off_threshold: ResolvedThreshold, line: int | None,
+    ) -> None:
+        # The "off" threshold must sit on the far side of the "on" threshold, or the actuator would flap.
+        if on_dir == "above":
+            overlaps = off_threshold.value > on_threshold.value
+        else:
+            overlaps = on_threshold.value > off_threshold.value
+        if overlaps:
+            self.error(
+                f"invalid hysteresis for {target_name!r}: on {on_dir} {on_threshold.value} "
+                f"conflicts with off {off_dir} {off_threshold.value}",
+                line,
+            )
+
+    def _analyze_boost(
+        self, item: dict, sensor: SensorSymbol | None, on_threshold: ResolvedThreshold | None, line: int | None,
+    ) -> BoostSpec | None:
+        boost_node = item["boost"]
+        label = f"boost duration on {item['target']!r}"
+        duration_ms = self._parse_duration_ms(boost_node["duration"], label, line, positive=True)
+        # A bare "boost <duration>;" reuses the toggle's "on" condition.
+        direction = boost_node["dir"] or item["on"]["dir"]
+        threshold = on_threshold
+        if boost_node["value"] and sensor is not None:
+            threshold = self._resolve_threshold(boost_node["value"], sensor, line)
+        if duration_ms is None or threshold is None:
+            return None
+        return BoostSpec(direction, threshold, duration_ms)
 
 
 def analyze(ast: dict) -> AnalyzedProgram:

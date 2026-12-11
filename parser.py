@@ -46,29 +46,40 @@ def classify_word(word):
     return "ID"
 
 
+def classify_symbol(symbol):
+    # "%" is lexed as a symbol but used as a unit; other symbols use their own text as kind: "{"
+    if symbol == "%":
+        return "UNIT"
+    return symbol
+
+
+def strip_quotes(string_token_text):
+    return string_token_text[1:-1]
+
+
 def tokenize(source):
     tokens = []
     line, line_start = 1, 0
 
-    for m in MASTER_RE.finditer(source):
-        group, text = m.lastgroup, m.group()
-        col = m.start() - line_start + 1
+    for match in MASTER_RE.finditer(source):
+        group = match.lastgroup
+        text = match.group()
+        col = match.start() - line_start + 1
 
         if group == "WORD":
             tokens.append(Token(classify_word(text), text, line, col))
         elif group in ("NUMBER", "STRING"):
             tokens.append(Token(group, text, line, col))
         elif group == "SYMBOL":
-            kind = "UNIT" if text == "%" else text      # symbols use their own text: "{"
-            tokens.append(Token(kind, text, line, col))
+            tokens.append(Token(classify_symbol(text), text, line, col))
         elif group == "ERROR":
             raise SyntaxErr(f"line {line}:{col}: unexpected character {text!r}")
         # SKIP and COMMENT produce no token
 
-        # keep line/col correct (comments and spaces can contain newlines)
+        # Comments and whitespace can span lines, so line/col tracking runs for every match.
         if "\n" in text:
             line += text.count("\n")
-            line_start = m.start() + text.rfind("\n") + 1
+            line_start = match.start() + text.rfind("\n") + 1
 
     # EOF: no characters, just marks the end of the input
     tokens.append(Token("EOF", "", line, len(source) - line_start + 1))
@@ -87,22 +98,19 @@ class Parser:
     # ---------- 5 small helpers, used by every rule ----------
 
     def peek(self):
-        # look at the current token without moving
         return self.tokens[self.pos]
 
     def check(self, *kinds):
-        # is the current token one of these kinds?
         return self.peek().kind in kinds
 
     def advance(self):
-        # take the current token and move to the next one
+        # Never moves past EOF, so peek() stays valid after the input ends.
         tok = self.peek()
         if tok.kind != "EOF":
             self.pos += 1
         return tok
 
     def expect(self, *kinds):
-        # the current token MUST be one of these kinds, otherwise syntax error
         if not self.check(*kinds):
             self.error("expected " + " or ".join(kinds))
         return self.advance()
@@ -146,24 +154,25 @@ class Parser:
     # config_block = "config" "{" { property } "}" ;
     def parse_config(self):
         self.expect("config")
-        self.expect("{")
-        props = []
-        while self.check("ID"):                 # FIRST(property) = ID
-            props.append(self.parse_property())
-        self.expect("}")
+        props = self.parse_property_block()
         return {"type": "config", "props": props}
 
     # device_decl = ( "sensor" | "actuator" ) ID "{" { property } "}" ;
     def parse_device(self):
         keyword = self.expect("sensor", "actuator")
         name = self.expect("ID")
-        self.expect("{")
-        props = []
-        while self.check("ID"):
-            props.append(self.parse_property())
-        self.expect("}")
+        props = self.parse_property_block()
         return {"type": keyword.kind, "name": name.text,
                 "props": props, "line": keyword.line}
+
+    # property_block = "{" { property } "}" ;
+    def parse_property_block(self):
+        self.expect("{")
+        props = []
+        while self.check("ID"):                 # FIRST(property) = ID
+            props.append(self.parse_property())
+        self.expect("}")
+        return props
 
     # const_decl = "const" ID "=" quantity ";" ;
     def parse_const(self):
@@ -189,23 +198,28 @@ class Parser:
         if self.check("true", "false"):
             return {"type": "bool", "value": self.advance().kind == "true"}
         if self.check("STRING"):
-            return {"type": "string", "value": self.advance().text[1:-1]}
+            string = self.advance()
+            return {"type": "string", "value": strip_quotes(string.text)}
         if self.check("NUMBER"):
-            low = self.parse_quantity()
-            if self.check(".."):                # optional part: [ ".." quantity ]
-                self.advance()
-                high = self.parse_quantity()
-                return {"type": "range", "low": low, "high": high}
-            return low
+            return self.parse_quantity_or_range()
         self.error("expected a pin, true, false, a string or a number")
+
+    # quantity_or_range = quantity [ ".." quantity ] ;
+    def parse_quantity_or_range(self):
+        low = self.parse_quantity()
+        if not self.check(".."):
+            return low
+        self.advance()
+        high = self.parse_quantity()
+        return {"type": "range", "low": low, "high": high}
 
     # quantity = NUMBER [ UNIT ] ;
     def parse_quantity(self):
         number = self.expect("NUMBER")
         unit = None
-        if self.check("UNIT"):                  # optional unit
+        if self.check("UNIT"):
             unit = self.advance().text
-        # number stays as text; semantic analysis converts it (int, float, hex)
+        # The number stays as text; semantic analysis converts it (int, float, hex).
         return {"type": "quantity", "number": number.text, "unit": unit}
 
     # rules_block = "rules" "{" { rule | toggle } "}" ;
@@ -214,14 +228,16 @@ class Parser:
         self.expect("{")
         items = []
         while not self.check("}"):
-            if self.check("if"):
-                items.append(self.parse_rule())
-            elif self.check("toggle"):
-                items.append(self.parse_toggle())
-            else:
-                self.error("expected if, toggle or }")
+            items.append(self.parse_rule_item())
         self.expect("}")
         return {"type": "rules", "items": items}
+
+    def parse_rule_item(self):
+        if self.check("if"):
+            return self.parse_rule()
+        if self.check("toggle"):
+            return self.parse_toggle()
+        self.error("expected if, toggle or }")
 
     # rule = "if" ID relop threshold "{" action { action } "}" ;
     # relop = ">" | "<" | ">=" | "<=" ;
@@ -250,34 +266,36 @@ class Parser:
         self.expect("by")
         sensor = self.expect("ID")
         self.expect("{")
-
-        self.expect("on")
-        on_dir = self.expect("above", "below")
-        on_value = self.parse_threshold()
-        self.expect(";")
-
-        self.expect("off")
-        off_dir = self.expect("above", "below")
-        off_value = self.parse_threshold()
-        self.expect(";")
-
+        on_clause = self.parse_toggle_clause("on")
+        off_clause = self.parse_toggle_clause("off")
         boost = None
         if self.check("boost"):
-            self.advance()
-            b_dir, b_val = None, None
-            if self.check("above", "below"):
-                b_dir = self.advance().kind
-                b_val = self.parse_threshold()
-                self.expect("for")
-            duration = self.parse_quantity()
-            self.expect(";")
-            boost = {"dir": b_dir, "value": b_val, "duration": duration}
-
+            boost = self.parse_boost()
         self.expect("}")
         return {"type": "toggle", "target": target.text, "sensor": sensor.text,
-                "on": {"dir": on_dir.kind, "value": on_value},
-                "off": {"dir": off_dir.kind, "value": off_value},
+                "on": on_clause, "off": off_clause,
                 "boost": boost, "line": start.line}
+
+    # toggle_clause = ( "on" | "off" ) direction threshold ";" ;
+    def parse_toggle_clause(self, keyword):
+        self.expect(keyword)
+        direction = self.expect("above", "below")
+        value = self.parse_threshold()
+        self.expect(";")
+        return {"dir": direction.kind, "value": value}
+
+    # boost = "boost" [ direction threshold "for" ] quantity ";" ;
+    def parse_boost(self):
+        self.expect("boost")
+        direction = None
+        value = None
+        if self.check("above", "below"):
+            direction = self.advance().kind
+            value = self.parse_threshold()
+            self.expect("for")
+        duration = self.parse_quantity()
+        self.expect(";")
+        return {"dir": direction, "value": value, "duration": duration}
 
     # threshold = quantity | ID ;
     def parse_threshold(self):
@@ -290,20 +308,28 @@ class Parser:
     # action = ID ( "on" [ "for" quantity ] | "off" ) ";" | "alert" STRING ";" ;
     def parse_action(self):
         if self.check("ID"):
-            target = self.advance()
-            state = self.expect("on", "off")
-            duration = None
-            if state.kind == "on" and self.check("for"):
-                self.advance()
-                duration = self.parse_quantity()
-            self.expect(";")
-            return {"type": "switch", "target": target.text, "state": state.kind, "duration": duration}
+            return self.parse_switch_action()
         if self.check("alert"):
-            self.advance()
-            message = self.expect("STRING")
-            self.expect(";")
-            return {"type": "alert", "message": message.text[1:-1]}
+            return self.parse_alert_action()
         self.error("expected a device name or alert")
+
+    # switch_action = ID ( "on" [ "for" quantity ] | "off" ) ";" ;
+    def parse_switch_action(self):
+        target = self.expect("ID")
+        state = self.expect("on", "off")
+        duration = None
+        if state.kind == "on" and self.check("for"):
+            self.advance()
+            duration = self.parse_quantity()
+        self.expect(";")
+        return {"type": "switch", "target": target.text, "state": state.kind, "duration": duration}
+
+    # alert_action = "alert" STRING ";" ;
+    def parse_alert_action(self):
+        self.expect("alert")
+        message = self.expect("STRING")
+        self.expect(";")
+        return {"type": "alert", "message": strip_quotes(message.text)}
 
 
 # ------------------------------------------------------------
@@ -344,7 +370,11 @@ if __name__ == "__main__":
     import sys
     import json
 
-    source = open(sys.argv[1]).read() if len(sys.argv) > 1 else EXAMPLE
+    if len(sys.argv) > 1:
+        with open(sys.argv[1]) as source_file:
+            source = source_file.read()
+    else:
+        source = EXAMPLE
     try:
         tokens = tokenize(source)
         ast = Parser(tokens).parse_program()
