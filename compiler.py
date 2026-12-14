@@ -2,7 +2,7 @@
 Smart Restroom DSL -> Arduino (.ino) Compiler Driver
 
 Pipeline:
-  1. Lexer             (parser.py:   tokenize)
+  1. Lexer             (lexer.py:    tokenize)
   2. Parser            (parser.py:   Parser -> AST)
   3. Semantic Analyzer (semantic.py: analyze -> AnalyzedProgram + SymbolTable)
   4. Code Generator    (codegen.py:  generate_arduino -> Arduino C++ .ino)
@@ -13,7 +13,8 @@ import json
 import sys
 
 from codegen import generate_arduino
-from parser import EXAMPLE, Parser, SyntaxErr, Token, tokenize
+from lexer import SyntaxErr, Token, tokenize
+from parser import EXAMPLE, Parser
 from semantic import ActuatorSymbol, AnalyzedProgram, ConfigInfo, ConstSymbol, PinRef, SemanticError, analyze
 
 

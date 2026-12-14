@@ -8,7 +8,8 @@ import io
 import unittest
 
 from compiler import compile_source, format_ast_tree, format_symbol_table, format_tokens, main
-from parser import EXAMPLE, Parser, tokenize
+from lexer import SyntaxErr, tokenize
+from parser import EXAMPLE, Parser
 from semantic import SemanticError, analyze
 
 
@@ -188,6 +189,31 @@ class TestValidCompilation(unittest.TestCase):
         self.assertIn('{ S_AMMONIA, OP_GT, 150.0f, ACT_FAN_BOOST, "", -1, false, 20000UL }', ino)
         for expected in ("UART Serial pin", "outside declared range", "exceeds LCD width"):
             self.assertIn(expected, warnings)
+
+
+class TestNumberTokens(unittest.TestCase):
+    def test_each_number_form_has_its_own_kind(self):
+        cases = [
+            ("0x27", ["HEX"]), ("0X1f", ["HEX"]), ("2.5f", ["FLOAT"]), ("2.5F", ["FLOAT"]),
+            ("2.5", ["DOUBLE"]), ("25", ["INT"]), ("2.5 cm", ["DOUBLE", "UNIT"]),
+            ("2.5fcm", ["DOUBLE", "ID"]), ("0..10", ["INT", "..", "INT"]),
+            ("0.5f..1.5", ["FLOAT", "..", "DOUBLE"]),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual([t.kind for t in tokenize(text)], [*expected, "EOF"])
+
+    def test_number_kinds_convert_to_values(self):
+        src = "board uno; const H = 0x1F; const F = 2.5f cm; const D = 2.5 cm; const I = 25;"
+        _, _, analyzed, ino = compile_source(src)
+        values = {name: const.quantity.value for name, const in analyzed.symbols.consts.items()}
+        self.assertEqual(values, {"H": 31, "F": 2.5, "D": 2.5, "I": 25})
+        self.assertIn("const float CONST_F = 2.5f;", ino)
+
+    def test_missing_number_is_a_syntax_error(self):
+        with self.assertRaises(SyntaxErr) as ctx:
+            Parser(tokenize("board uno; const X = ;")).parse_program()
+        self.assertIn("expected HEX or FLOAT or DOUBLE or INT, found ';'", str(ctx.exception))
 
 
 class TestBugFixes(unittest.TestCase):

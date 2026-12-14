@@ -1,101 +1,13 @@
-import re
-from collections import namedtuple
+from lexer import SyntaxErr, strip_quotes, tokenize
 
-
-# ------------------------------------------------------------
-# PART 1: LEXER (text -> tokens)
-# ------------------------------------------------------------
-
-# A token = its kind (type), its text (lexeme), and where it is.
-Token = namedtuple("Token", "kind text line col")
-
-KEYWORDS = {"board", "sensor", "actuator", "config", "rules", "const",
-            "if", "toggle", "by", "above", "below",
-            "on", "off", "boost", "for", "alert", "true", "false"}
-BOARDS = {"uno", "esp32"}
-UNITS = {"ppm", "cm", "ms", "s", "min"}          # "%" is handled as a symbol
-PIN_RE = re.compile(r"D[0-9]+|A[0-9]+|GPIO[0-9]+")
-
-# One regex per token class. Order matters: the first match wins.
-TOKEN_SPEC = [
-    ("SKIP",    r"[ \t\r\n]+"),                                    # spaces, newlines
-    ("COMMENT", r"//[^\n]*|/\*[\s\S]*?\*/"),                       # // and /* */
-    ("NUMBER",  r"0[xX][0-9A-Fa-f]+|[0-9]+\.[0-9]+|[0-9]+"),       # hex, float, int
-    ("STRING",  r'"[^"\n]*"'),                                     # "HIGH ODOR"
-    ("WORD",    r"[A-Za-z_][A-Za-z0-9_]*"),                        # classified later
-    ("SYMBOL",  r">=|<=|\.\.|[><=;{}%]"),                          # longest first
-    ("ERROR",   r"."),                                             # anything else
-]
-MASTER_RE = re.compile("|".join(f"(?P<{name}>{rx})" for name, rx in TOKEN_SPEC))
-
-
-class SyntaxErr(Exception):
-    pass
-
-
-def classify_word(word):
-    # A word is matched once, then sorted into a token kind in this order.
-    if word in KEYWORDS:
-        return word                 # keywords use their own text as kind: "if"
-    if word in BOARDS:
-        return "BOARD_NAME"
-    if word in UNITS:
-        return "UNIT"
-    if PIN_RE.fullmatch(word):
-        return "PIN"
-    return "ID"
-
-
-def classify_symbol(symbol):
-    # "%" is lexed as a symbol but used as a unit; other symbols use their own text as kind: "{"
-    if symbol == "%":
-        return "UNIT"
-    return symbol
-
-
-def strip_quotes(string_token_text):
-    return string_token_text[1:-1]
-
-
-def tokenize(source):
-    tokens = []
-    line, line_start = 1, 0
-
-    for match in MASTER_RE.finditer(source):
-        group = match.lastgroup
-        text = match.group()
-        col = match.start() - line_start + 1
-
-        if group == "WORD":
-            tokens.append(Token(classify_word(text), text, line, col))
-        elif group in ("NUMBER", "STRING"):
-            tokens.append(Token(group, text, line, col))
-        elif group == "SYMBOL":
-            tokens.append(Token(classify_symbol(text), text, line, col))
-        elif group == "ERROR":
-            raise SyntaxErr(f"line {line}:{col}: unexpected character {text!r}")
-        # SKIP and COMMENT produce no token
-
-        # Comments and whitespace can span lines, so line/col tracking runs for every match.
-        if "\n" in text:
-            line += text.count("\n")
-            line_start = match.start() + text.rfind("\n") + 1
-
-    # EOF: no characters, just marks the end of the input
-    tokens.append(Token("EOF", "", line, len(source) - line_start + 1))
-    return tokens
-
-
-# ------------------------------------------------------------
-# PART 2: PARSER (tokens -> AST)
-# ------------------------------------------------------------
+'''PARSER: tokens --> AST'''
 
 class Parser:
     def __init__(self, tokens):
         self.tokens = tokens
         self.pos = 0                # index of the current token
 
-    # ---------- 5 small helpers, used by every rule ----------
+    # ----- 5 helper functions -----
 
     def peek(self):
         return self.tokens[self.pos]
@@ -120,7 +32,7 @@ class Parser:
         found = tok.text if tok.kind != "EOF" else "end of file"
         raise SyntaxErr(f"line {tok.line}:{tok.col}: {message}, found {found!r}")
 
-    # ---------- one function per grammar rule ----------
+    # ----- function for each grammar rule -----
 
     # program = board_decl { declaration } EOF ;
     def parse_program(self):
@@ -200,7 +112,7 @@ class Parser:
         if self.check("STRING"):
             string = self.advance()
             return {"type": "string", "value": strip_quotes(string.text)}
-        if self.check("NUMBER"):
+        if self.check("HEX", "FLOAT", "DOUBLE", "INT"):
             return self.parse_quantity_or_range()
         self.error("expected a pin, true, false, a string or a number")
 
@@ -213,14 +125,16 @@ class Parser:
         high = self.parse_quantity()
         return {"type": "range", "low": low, "high": high}
 
-    # quantity = NUMBER [ UNIT ] ;
+    # quantity = number [ UNIT ] ;
+    # number = HEX | FLOAT | DOUBLE | INT ;
     def parse_quantity(self):
-        number = self.expect("NUMBER")
+        number = self.expect("HEX", "FLOAT", "DOUBLE", "INT")
         unit = None
         if self.check("UNIT"):
             unit = self.advance().text
-        # The number stays as text; semantic analysis converts it (int, float, hex).
-        return {"type": "quantity", "number": number.text, "unit": unit}
+        # The number stays as text; semantic analysis converts it using its kind.
+        return {"type": "quantity", "number": number.text,
+                "number_kind": number.kind, "unit": unit}
 
     # rules_block = "rules" "{" { rule | toggle } "}" ;
     def parse_rules(self):
@@ -299,7 +213,7 @@ class Parser:
 
     # threshold = quantity | ID ;
     def parse_threshold(self):
-        if self.check("NUMBER"):
+        if self.check("HEX", "FLOAT", "DOUBLE", "INT"):
             return self.parse_quantity()
         if self.check("ID"):                    # a constant name, e.g. ODOR_LIMIT
             return {"type": "const_ref", "name": self.advance().text}

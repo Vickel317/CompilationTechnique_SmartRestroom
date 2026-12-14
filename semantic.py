@@ -2,7 +2,7 @@
 PART 3: SEMANTIC ANALYZER (AST -> Validated Program IR + Symbol Table)
 
 Checks meaning and hardware rules the grammar alone cannot catch:
-  1. Number & unit conversion (int, float, hex; ms/s/min -> ms)
+  1. Number & unit conversion (hex, float, double, int; ms/s/min -> ms)
   2. Symbol table & duplicate/undeclared name checks
   3. Board-specific pin validation (uno vs esp32) & pin/I2C conflicts
   4. Device property validation & structural kind inference
@@ -112,14 +112,12 @@ def line_suffix(line: int | None) -> str:
     return f" (line {line})"
 
 
-def is_hex_literal(text: str) -> bool:
-    return text.startswith(("0x", "0X"))
-
-
-def parse_number_text(text: str) -> int | float:
-    if is_hex_literal(text):
+def parse_number_text(text: str, kind: str) -> int | float:
+    if kind == "HEX":
         return int(text, 16)
-    if "." in text:
+    if kind == "FLOAT":
+        return float(text.rstrip("fF"))
+    if kind == "DOUBLE":
         return float(text)
     return int(text)
 
@@ -320,11 +318,12 @@ class SemanticAnalyzer:
             self.error(f"expected numeric quantity, got {node.get('type')!r}", line)
             return None
         text = node["number"]
+        kind = node["number_kind"]
         unit = node["unit"]
-        if is_hex_literal(text) and unit is not None:
+        if kind == "HEX" and unit is not None:
             self.error(f"hex literal {text} cannot have unit {unit!r}", line)
             return None
-        return QuantityValue(parse_number_text(text), unit)
+        return QuantityValue(parse_number_text(text, kind), unit)
 
     def _parse_range(self, node: dict, line: int | None) -> RangeValue | None:
         if node.get("type") != "range":
