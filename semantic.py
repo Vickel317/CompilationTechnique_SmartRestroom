@@ -5,7 +5,7 @@ The parser checks that a program is written correctly. This file checks that it 
 1. Pass 1 reads the declarations: checks each property and fills the symbol table and pin map.
 2. Pass 2 reads the rules: checks names, units and thresholds against the symbol table.
 
-While checking, it adds what it learned to the AST nodes ("decorates" them):
+While checking, it adds what it learned to the AST nodes (decorates them):
     quantity   value (the number), ms (if it is a duration)
     range      unit
     pin        arduino (name in the generated C++), role
@@ -37,7 +37,7 @@ ESP32_INVALID    = {20, 24, 28, 29, 30, 31}
 ESP32_INPUT_ONLY = {34, 35, 36, 39}
 ESP32_ADC        = {0, 2, 4, 12, 13, 14, 15, 25, 26, 27, 32, 33, 34, 35, 36, 39}
 
-REQUIRED = object()         # marks a property that has no default
+REQUIRED = object() # marks a property that has no default
 
 
 def prop(check, default=None, **options):
@@ -103,8 +103,8 @@ DEVICE_PROPS = {
 
 # A device's kind is not written in the program. The first of these properties it has decides.
 KIND_CLUES = {
-    "sensor": {"trig": "ultrasonic", "echo": "ultrasonic", "clean_air": "gas_mq135",
-               "range": "analog_mapped", "per_visitor": "counter", "pin": "generic_pin"},
+    "sensor": {"trig": "ultrasonic", "echo": "ultrasonic", "clean_air": "gas_mq135", 
+                "range": "analog_mapped", "per_visitor": "counter", "pin": "generic_pin"},
     "actuator": {"address": "lcd", "pin": "digital"},
 }
 
@@ -156,7 +156,7 @@ class SemanticError(Exception):
     def __init__(self, errors):
         self.errors = errors
         super().__init__(f"Semantic analysis failed with {len(errors)} error(s):\n"
-                         + "\n".join(f"  - {e}" for e in errors))
+                        + "\n".join(f"  - {e}" for e in errors))
 
 
 class CheckFailed(Exception):
@@ -227,8 +227,7 @@ class SemanticAnalyzer:
 
         if self.errors:
             raise SemanticError(self.errors)
-        return AnalyzedProgram(self.board, self.ast, self.symbols, self.pins, self.config,
-                               rules, self.slots, self.fan, self.warnings)
+        return AnalyzedProgram(self.board, self.ast, self.symbols, self.pins, self.config, rules, self.slots, self.fan, self.warnings)
 
     # ----- symbol table -----
 
@@ -443,7 +442,7 @@ class SemanticAnalyzer:
         sensors = self.symbols_of("sensor")
         # A plain pin sensor can stand in for the gas sensor if its pin can be read as analog.
         plain = [s for s in sensors if s.kind == "generic_pin" and s.props["pin"] is not None
-                 and can_read_analog(self.board, s.props["pin"])]
+                and can_read_analog(self.board, s.props["pin"])]
         gas = [s for s in sensors if s.kind in ("gas_mq135", "analog_mapped")] + plain
         soap = [s for s in sensors if s.kind == "ultrasonic"]
         visitors = [s for s in sensors if s.kind == "counter"]
@@ -500,7 +499,7 @@ class SemanticAnalyzer:
         # "off" must be on the far side of "on", or the actuator would keep flipping.
         if (off_value > on_value) if on["dir"] == "above" else (on_value > off_value):
             self.error(f"invalid hysteresis for {target.name!r}: on {on['dir']} {on_value} "
-                       f"conflicts with off {off['dir']} {off_value}")
+                    f"conflicts with off {off['dir']} {off_value}")
         if rule["boost"] is not None:
             self.check_boost(rule, target, sensor)
 
@@ -520,7 +519,7 @@ class SemanticAnalyzer:
         if sensor not in self.slots:
             in_use = ", ".join(repr(s.name) for s in self.slots if s is not None) or "none"
             self.error(f"sensor {name!r} cannot be used in rules: the runtime only reads one gas/analog-pin sensor, "
-                       f"one ultrasonic sensor and one counter sensor (in use: {in_use})")
+                    f"one ultrasonic sensor and one counter sensor (in use: {in_use})")
         return sensor
 
     def lookup_switchable(self, name):
@@ -558,55 +557,360 @@ class SemanticAnalyzer:
 def analyze(ast):
     return SemanticAnalyzer(ast).analyze()
 
-
-SEMANTIC_EXAMPLE = """\
-board uno;
-const ODOR_LIMIT = 700 ppm;
-sensor gas   { pin = A0; clean_air = 420 ppm; warmup = 5 s; }
-actuator fan { pin = D7; active_low = true; }
-rules {
-    toggle fan by gas { on above ODOR_LIMIT; off below 600 ppm; boost 30 s; }
-    if gas > ODOR_LIMIT { alert "HIGH ODOR"; }
+# Taking the JSON from the parser result
+AST_EXAMPLE = """
+{
+    "board": "uno",
+    "decls": [
+        {
+        "type": "config",
+        "props": [
+            {
+            "name": "sensor_period",
+            "value": {
+                "type": "quantity",
+                "number": "500",
+                "number_kind": "INT",
+                "unit": "ms"
+            },
+            "line": 5
+            },
+            {
+            "name": "ir_pin",
+            "value": {
+                "type": "pin",
+                "pin": "D3"
+            },
+            "line": 6
+            },
+            {
+            "name": "ir_next",
+            "value": {
+                "type": "quantity",
+                "number": "0x15",
+                "number_kind": "HEX",
+                "unit": null
+            },
+            "line": 7
+            },
+            {
+            "name": "ir_prev",
+            "value": {
+                "type": "quantity",
+                "number": "0x07",
+                "number_kind": "HEX",
+                "unit": null
+            },
+            "line": 8
+            },
+            {
+            "name": "clean_btn",
+            "value": {
+                "type": "pin",
+                "pin": "D4"
+            },
+            "line": 9
+            }
+        ],
+        "line": 4
+        },
+        {
+        "type": "const",
+        "name": "ODOR_LIMIT",
+        "value": {
+            "type": "quantity",
+            "number": "700",
+            "number_kind": "INT",
+            "unit": "ppm"
+        },
+        "line": 12
+        },
+        {
+        "type": "sensor",
+        "name": "gas",
+        "props": [
+            {
+            "name": "pin",
+            "value": {
+                "type": "pin",
+                "pin": "A0"
+            },
+            "line": 14
+            },
+            {
+            "name": "warmup",
+            "value": {
+                "type": "quantity",
+                "number": "5",
+                "number_kind": "INT",
+                "unit": "s"
+            },
+            "line": 14
+            },
+            {
+            "name": "clean_air",
+            "value": {
+                "type": "quantity",
+                "number": "420",
+                "number_kind": "INT",
+                "unit": "ppm"
+            },
+            "line": 14
+            }
+        ],
+        "line": 14
+        },
+        {
+        "type": "sensor",
+        "name": "soap",
+        "props": [
+            {
+            "name": "trig",
+            "value": {
+                "type": "pin",
+                "pin": "D9"
+            },
+            "line": 15
+            },
+            {
+            "name": "echo",
+            "value": {
+                "type": "pin",
+                "pin": "D10"
+            },
+            "line": 15
+            },
+            {
+            "name": "full",
+            "value": {
+                "type": "quantity",
+                "number": "2",
+                "number_kind": "INT",
+                "unit": "cm"
+            },
+            "line": 15
+            },
+            {
+            "name": "empty",
+            "value": {
+                "type": "quantity",
+                "number": "20",
+                "number_kind": "INT",
+                "unit": "cm"
+            },
+            "line": 15
+            }
+        ],
+        "line": 15
+        },
+        {
+        "type": "sensor",
+        "name": "visitors",
+        "props": [
+            {
+            "name": "pin",
+            "value": {
+                "type": "pin",
+                "pin": "D2"
+            },
+            "line": 16
+            },
+            {
+            "name": "per_visitor",
+            "value": {
+                "type": "quantity",
+                "number": "2",
+                "number_kind": "INT",
+                "unit": null
+            },
+            "line": 16
+            }
+        ],
+        "line": 16
+        },
+        {
+        "type": "actuator",
+        "name": "fan",
+        "props": [
+            {
+            "name": "pin",
+            "value": {
+                "type": "pin",
+                "pin": "D7"
+            },
+            "line": 18
+            },
+            {
+            "name": "active_low",
+            "value": {
+                "type": "bool",
+                "value": true
+            },
+            "line": 18
+            },
+            {
+            "name": "led",
+            "value": {
+                "type": "pin",
+                "pin": "D8"
+            },
+            "line": 18
+            }
+        ],
+        "line": 18
+        },
+        {
+        "type": "actuator",
+        "name": "buzzer",
+        "props": [
+            {
+            "name": "pin",
+            "value": {
+                "type": "pin",
+                "pin": "D6"
+            },
+            "line": 19
+            }
+        ],
+        "line": 19
+        },
+        {
+        "type": "actuator",
+        "name": "alert_led",
+        "props": [
+            {
+            "name": "pin",
+            "value": {
+                "type": "pin",
+                "pin": "D13"
+            },
+            "line": 20
+            }
+        ],
+        "line": 20
+        },
+        {
+        "type": "actuator",
+        "name": "lcd",
+        "props": [
+            {
+            "name": "address",
+            "value": {
+                "type": "quantity",
+                "number": "0x27",
+                "number_kind": "HEX",
+                "unit": null
+            },
+            "line": 21
+            }
+        ],
+        "line": 21
+        },
+        {
+        "type": "rules",
+        "items": [
+            {
+            "type": "toggle",
+            "target": "fan",
+            "sensor": "gas",
+            "on": {
+                "dir": "above",
+                "value": {
+                "type": "const_ref",
+                "name": "ODOR_LIMIT"
+                }
+            },
+            "off": {
+                "dir": "below",
+                "value": {
+                "type": "quantity",
+                "number": "600",
+                "number_kind": "INT",
+                "unit": "ppm"
+                }
+            },
+            "boost": {
+                "dir": null,
+                "value": null,
+                "duration": {
+                "type": "quantity",
+                "number": "30",
+                "number_kind": "INT",
+                "unit": "s"
+                }
+            },
+            "line": 24
+            },
+            {
+            "type": "if",
+            "sensor": "gas",
+            "op": ">",
+            "threshold": {
+                "type": "const_ref",
+                "name": "ODOR_LIMIT"
+            },
+            "actions": [
+                {
+                "type": "alert",
+                "message": "HIGH ODOR"
+                }
+            ],
+            "line": 25
+            },
+            {
+            "type": "if",
+            "sensor": "soap",
+            "op": "<",
+            "threshold": {
+                "type": "quantity",
+                "number": "10",
+                "number_kind": "INT",
+                "unit": "%"
+            },
+            "actions": [
+                {
+                "type": "alert",
+                "message": "LOW SOAP"
+                }
+            ],
+            "line": 26
+            },
+            {
+            "type": "if",
+            "sensor": "visitors",
+            "op": ">",
+            "threshold": {
+                "type": "quantity",
+                "number": "50",
+                "number_kind": "INT",
+                "unit": null
+            },
+            "actions": [
+                {
+                "type": "alert",
+                "message": "CLEANING DUE"
+                }
+            ],
+            "line": 27
+            }
+        ]
+        }
+    ]
 }
 """
 
-
-def print_tree(node, label="program", indent=0):
-    # Simple fields go on the node's own line, child nodes go below it.
-    fields = [f"{k}={v!r}" for k, v in node.items() if not isinstance(v, (dict, list))]
-    print("  " * indent + f"{label}: " + "  ".join(fields))
-    for key, child in node.items():
-        children = child if isinstance(child, list) else [child]
-        for item in children:
-            if isinstance(item, dict):
-                print_tree(item, key, indent + 1)
-
-
-def print_symbol_table(program):
-    print(f"{'NAME':<12} {'CATEGORY':<10} {'KIND':<14} {'UNIT':<6} VALUE / PROPERTIES")
-    for s in program.symbols.values():
-        details = s.value
-        if s.props is not None:
-            details = ", ".join(f"{k}={v.name if isinstance(v, PinRef) else v}" for k, v in s.props.items())
-        print(f"{s.name:<12} {s.category:<10} {s.kind:<14} {s.unit or '-':<6} {details}")
-    print(f"\n{'PIN':<12} {'ARDUINO':<10} {'ROLE':<14} USED BY")
-    for p in program.pins.values():
-        print(f"{p.name:<12} {p.arduino_expr:<10} {p.role:<14} {p.owner}")
-
-
 if __name__ == "__main__":
-    from lexer import tokenize
-    from parser import Parser
+    import json
 
-    ast = Parser(tokenize(SEMANTIC_EXAMPLE)).parse_program()
-    print("=== PROGRAM ===")
-    print(SEMANTIC_EXAMPLE)
-    print("=== INPUT: AST FROM THE PARSER ===")
-    print_tree(ast)
-    program = analyze(ast)
-    print("\n=== OUTPUT: DECORATED AST ===")
-    print_tree(program.ast)
-    print("\n=== OUTPUT: SYMBOL TABLE ===")
-    print_symbol_table(program)
-    for warning in program.warnings:
-        print("\nWarning:", warning)
+    try:
+        program = analyze(json.loads(AST_EXAMPLE))
+        print("DECORATED AST")
+        print(json.dumps(program.ast, indent=2))
+        print("\nSYMBOL TABLE")
+        for s in program.symbols.values():
+            print(f"{s.name:<12} {s.category:<10} {s.kind:<12} {s.unit}")
+        print("\nPIN MAP")
+        for pin in program.pins.values():
+            print(f"{pin.name:<12} {pin.role:<10} {pin.owner}")
+    except SemanticError as e:
+        print(e)

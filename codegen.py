@@ -1,5 +1,5 @@
 """
-PART 4: CODE GENERATOR (AnalyzedProgram -> Tinkercad / Arduino .ino sketch)
+CODE GENERATOR (AnalyzedProgram -> Tinkercad / Arduino .ino sketch)
 
 Compiles the validated Smart Restroom DSL program into:
 1. Board-specific pin constants & sensor/actuator settings
