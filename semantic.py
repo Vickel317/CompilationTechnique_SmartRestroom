@@ -44,7 +44,7 @@ def prop(check, default=None, **options):
     # check = the SemanticAnalyzer method that validates the property
     return check, default, options
 
-
+# PROPERTIES FOR CONFIGS
 CONFIG_PROPS = {
     "sensor_period": prop("check_time", 500, positive=True),
     "lcd_period":    prop("check_time", 500, positive=True),
@@ -56,7 +56,7 @@ CONFIG_PROPS = {
     "ir_prev":       prop("check_int", 0x07, low=0, high=255),
 }
 
-# The properties each kind of device accepts.
+# PROPERTIES FOR DEVICES
 DEVICE_PROPS = {
     "ultrasonic": {
         "trig":        prop("check_pin", REQUIRED, role="output"),
@@ -177,7 +177,7 @@ class SemanticAnalyzer:
         self.warnings = []
         self.line = None                        # line of the node being checked
 
-    # ----- 4 small helpers, used by every check -----
+    # ----- helper functions used by every check -----
 
     def error(self, message):
         # Stop checking the current node, like error() in the parser.
