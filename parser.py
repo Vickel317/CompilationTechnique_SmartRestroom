@@ -65,9 +65,9 @@ class Parser:
 
     # config_block = "config" "{" { property } "}" ;
     def parse_config(self):
-        self.expect("config")
+        keyword = self.expect("config")
         props = self.parse_property_block()
-        return {"type": "config", "props": props}
+        return {"type": "config", "props": props, "line": keyword.line}
 
     # device_decl = ( "sensor" | "actuator" ) ID "{" { property } "}" ;
     def parse_device(self):
@@ -244,11 +244,6 @@ class Parser:
         message = self.expect("STRING")
         self.expect(";")
         return {"type": "alert", "message": strip_quotes(message.text)}
-
-
-# ------------------------------------------------------------
-# PART 3: RUN IT
-# ------------------------------------------------------------
 
 EXAMPLE = """
 board uno;

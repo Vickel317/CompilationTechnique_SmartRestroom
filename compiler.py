@@ -1,11 +1,9 @@
 """
-Smart Restroom DSL -> Arduino (.ino) Compiler Driver
-
 Pipeline:
-  1. Lexer             (lexer.py:    tokenize)
-  2. Parser            (parser.py:   Parser -> AST)
-  3. Semantic Analyzer (semantic.py: analyze -> AnalyzedProgram + SymbolTable)
-  4. Code Generator    (codegen.py:  generate_arduino -> Arduino C++ .ino)
+1. Lexer             (lexer.py:    tokenize)
+2. Parser            (parser.py:   Parser -> AST)
+3. Semantic Analyzer (semantic.py: analyze -> decorated AST + symbol table)
+4. Code Generator    (codegen.py:  generate_arduino -> Arduino C++ .ino)
 """
 
 import argparse
@@ -15,7 +13,7 @@ import sys
 from codegen import generate_arduino
 from lexer import SyntaxErr, Token, tokenize
 from parser import EXAMPLE, Parser
-from semantic import ActuatorSymbol, AnalyzedProgram, ConfigInfo, ConstSymbol, PinRef, SemanticError, analyze
+from semantic import AnalyzedProgram, PinRef, SemanticError, Symbol, analyze
 
 
 # ------------------------------------------------------------
@@ -143,15 +141,17 @@ def _format_action(action: dict) -> str:
 # ------------------------------------------------------------
 
 def format_symbol_table(program: AnalyzedProgram) -> str:
-    symbols = program.symbols
+    by_category = {"constant": [], "sensor": [], "actuator": []}
+    for symbol in program.symbols.values():
+        by_category[symbol.category].append(symbol)
     lines = _format_config_summary(program.board, program.config)
-    lines += _format_section("Constants", [_format_const_row(c) for c in symbols.consts.values()])
+    lines += _format_section("Constants", [_format_const_row(c) for c in by_category["constant"]])
     lines += _format_section("Sensors", [
-        f"  {s.name:<16} kind={s.sensor_kind:<14} unit={s.unit or 'unitless'}"
-        for s in symbols.sensors.values()
+        f"  {s.name:<16} kind={s.kind:<14} unit={s.unit or 'unitless'}"
+        for s in by_category["sensor"]
     ])
-    lines += _format_section("Actuators", [_format_actuator_row(a) for a in symbols.actuators.values()])
-    lines += _format_section("Pin Map", _format_pin_map_rows(symbols.pins))
+    lines += _format_section("Actuators", [_format_actuator_row(a) for a in by_category["actuator"]])
+    lines += _format_section("Pin Map", _format_pin_map_rows(program.pins))
     if program.warnings:
         lines += _format_section("Warnings", [f"  - {w}" for w in program.warnings])
     return "\n".join(lines)
@@ -161,31 +161,32 @@ def _format_section(title: str, rows: list[str]) -> list[str]:
     return ["", f"[{title}]", *(rows or ["  (none)"])]
 
 
-def _format_config_summary(board: str, config: ConfigInfo) -> list[str]:
+def _format_config_summary(board: str, config: dict) -> list[str]:
     lines = [
         f"Board         : {board}",
-        f"Sensor Period : {config.sensor_period_ms} ms",
-        f"Serial Baud   : {config.baud_rate}",
+        f"Sensor Period : {config['sensor_period']} ms",
+        f"Serial Baud   : {config['baud_rate']}",
     ]
-    if config.ir_pin is not None:
+    ir_pin, clean_btn = config["ir_pin"], config["clean_btn"]
+    if ir_pin is not None:
         lines.append(
-            f"Config IR Pin : {config.ir_pin.name} (Arduino pin {config.ir_pin.arduino_expr}, "
-            f"next=0x{config.ir_next:02X}, prev=0x{config.ir_prev:02X})"
+            f"Config IR Pin : {ir_pin.name} (Arduino pin {ir_pin.arduino_expr}, "
+            f"next=0x{config['ir_next']:02X}, prev=0x{config['ir_prev']:02X})"
         )
-    if config.clean_btn is not None:
-        lines.append(f"Clean Button  : {config.clean_btn.name} (Arduino pin {config.clean_btn.arduino_expr})")
+    if clean_btn is not None:
+        lines.append(f"Clean Button  : {clean_btn.name} (Arduino pin {clean_btn.arduino_expr})")
     return lines
 
 
-def _format_const_row(const: ConstSymbol) -> str:
-    unit = f" {const.quantity.unit}" if const.quantity.unit else ""
-    return f"  {const.name:<16} = {const.quantity.value}{unit}"
+def _format_const_row(const: Symbol) -> str:
+    unit = f" {const.unit}" if const.unit else ""
+    return f"  {const.name:<16} = {const.value}{unit}"
 
 
-def _format_actuator_row(actuator: ActuatorSymbol) -> str:
+def _format_actuator_row(actuator: Symbol) -> str:
     props = actuator.props
-    head = f"  {actuator.name:<16} kind={actuator.actuator_kind:<10} "
-    if actuator.actuator_kind == "lcd":
+    head = f"  {actuator.name:<16} kind={actuator.kind:<10} "
+    if actuator.kind == "lcd":
         return head + f"address=0x{props['address']:02X} ({props['cols']}x{props['rows']})"
     led = f" led={props['led'].name}" if props.get("led") else ""
     return head + f"pin={props['pin'].name} active_low={props['active_low']}{led}"
