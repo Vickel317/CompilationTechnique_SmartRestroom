@@ -17,11 +17,11 @@ Alert alert_3("CLEANING DUE");
 
 void run_rules() {
   // line 25
-  if (sensor_gas.value > 700.0) actuator_fan.on();
+  if (sensor_gas.value > 4673269.0) actuator_fan.on();
   if (sensor_gas.value < 600.0) actuator_fan.off();
-  if (sensor_gas.value > 700.0) actuator_fan.on_for(30000);
+  if (sensor_gas.value > 4673269.0) actuator_fan.on_for(30000);
   // line 26
-  if (sensor_gas.value > 700.0) {
+  if (sensor_gas.value > 4673269.0) {
     alert_1.raise();
   }
   // line 27
